@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
 
+- Added curriculum labels and selection highlighting to the recommended timetable, with advisory credit estimates in recommended and major course lists and a reminder that official review determines fulfillment.
+- Added timetable-slot discovery for general-education and public electives, with conflict-aware ranking by displayed average, ratings across matching course codes with safeguards for ambiguous titles, and links to native search and jCourse.
+- Added on-demand ratings without an LLM, flagged small rating samples and substantial recent rating changes, and extended jCourse actions to recommended timetable selection.
+- Added an SJTU Chat summary source with jAccount browser sign-in, Auto model selection, and streamed responses that show reasoning progress and distinguish stalled connections from long generation.
+- Added filter management to the quick selector and improved general-education recommendations by checking confirmed enrollments in the selected term and the previous term against progress details and roster records.
+- Added a one-time guide with a preview in settings, grouped review controls, and made summaries collapsible. Course actions adapt to available space and conflict details stay open during rescans. Community links and native course queries remain usable while community ratings load.
 - Made English the primary metadata language and retained complete Simplified Chinese localization.
 
 ## 0.10.0

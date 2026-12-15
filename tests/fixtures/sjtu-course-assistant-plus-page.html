@@ -11,13 +11,21 @@
     .panel { margin-bottom: 12px; border: 1px solid #bce8f1; border-radius: 4px; background: #fff; }
     .panel-heading { position: relative; padding: 10px 15px; background: #d9edf7; cursor: pointer; }
     .panel-title { margin: 0; padding-right: 50px; font-size: 16px; }
-    .expand_close { position: absolute; top: 10px; right: 14px; }
-    .expand1::after { content: "展开"; }
-    .close1::after { content: "关闭"; }
+    .panel-heading .expand_close {
+      position: absolute; top: 50%; right: 22px; margin-top: -9px;
+      display: grid; place-items: center; width: 16px; height: 16px;
+      border: 1px solid #6189a1; border-radius: 50%; background: white;
+    }
+    .expand_close::after {
+      content: ""; width: 6px; height: 6px; border: solid #6189a1;
+      border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg);
+    }
+    .close1::after { transform: translateY(2px) rotate(225deg); }
+    .panel-heading span { padding-right: 32px; }
     .panel-body { padding: 12px 15px; overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; }
     th, td { padding: 8px; border: 1px solid #ddd; text-align: left; vertical-align: top; }
-    .right_div { display: none; }
+    .right_div .outer_xkxx_list { display: none; }
     button { font: inherit; }
     .searchbox { padding: 12px; border: 1px solid #ddd; border-radius: 5px; background: #fff; }
     .search-filter, .selected-attr, .condition-row { margin-bottom: 8px; }
@@ -34,6 +42,7 @@
     <strong>离线脱敏测试页</strong>：课程面板结构由 CDP 从真实选课页面提取；所有课程、教师和选课信息均为测试数据，外部网络请求已禁用。
   </div>
   <input type="hidden" id="xqh_id" value="02">
+  <p>2026-2027 学年 1 学期 · 测试选课 <span id="sysj"></span></p>
   <div id="searchBox">
     <div class="form-horizontal sl_all_form searchbox">
       <div class="row search-filter"><input type="text" name="searchInput" class="form-control filter-input" placeholder="课程号/名称/教师"><button type="button" name="query">查询</button><button type="button" name="reset">重置条件</button></div>
@@ -47,6 +56,7 @@
     </div>
   </div>
   <ul id="nav_tab">
+    <li><a id="tab_kklx_01_fixture" href="javascript:void(0);">主修课程</a></li>
     <li><a id="tab_kklx_30_fixture" href="javascript:void(0);">任选课程</a></li>
     <li class="active"><a id="tab_kklx_10_fixture" href="javascript:void(0);">通识课</a></li>
     <li><a id="tab_kklx_11_fixture" href="javascript:void(0);">公共选修课</a></li>
@@ -54,7 +64,11 @@
   <div id="contentBox"></div>
   <div id="more"><font>[<a href="javascript:void(0);">点此查看更多</a>]</font></div>
   <div class="right_div">
-    <div class="outer_xkxx_list"><h6>(TEST9001)已选测试课程 - 2.0 学分</h6><ul><li class="list-group-item">测试教学班 测试教师<p class="time">星期二第3-4节{1-16周}</p></li></ul></div>
+    <div id="myCourseTableZzxk"><table id="xskbtable" class="table table-bordered">
+      <thead><tr><th>节次</th><th>星期一</th><th>星期二</th></tr></thead>
+      <tbody><tr><th>第 3 节</th><td id="td_1-3" style="background-color:#dff0d8">&nbsp;</td><td id="td_2-3" style="background-color:#f2dede">&nbsp;</td></tr></tbody>
+    </table></div>
+    <div class="outer_xkxx_list"><h6>(TEST9001)已选测试课程 - 2.0 学分</h6><ul><li class="list-group-item">测试教学班 测试教师 已选上<p class="time">星期二第3-4节{1-16周}</p></li></ul></div>
     <div class="outer_xkxx_list"><h6>(TEST9002)第二门已选测试课程 - 2.0 学分</h6><ul><li class="list-group-item">测试教学班 测试教师<p class="time">星期二第4-5节{1-8周}</p></li></ul></div>
   </div>
   <script>
@@ -147,6 +161,10 @@
         }
       });
 
+      document.addEventListener("mousedown", (event) => {
+        if (!event.target.closest(".right_div")) document.querySelector(".right_div").hidden = true;
+      });
+
       document.querySelector("#nav_tab").addEventListener("click", (event) => {
         const tab = event.target.closest && event.target.closest("[id^='tab_kklx_']");
         if (!tab) return;
@@ -184,21 +202,91 @@
         }
         if (event.target.closest && event.target.closest("button[name='query']")) {
           const selected = document.querySelector("#searchBox .selecteds").textContent.trim() || "无高级条件";
-          document.querySelector(".fixture-note").setAttribute("data-last-query", selected);
+          const keyword = document.querySelector("#searchBox input[name='searchInput']").value;
+          document.querySelector(".fixture-note").setAttribute("data-last-query", keyword || selected);
         }
       });
 
       window.GM_getValue = (key, fallback) => localStorage.getItem(key) ?? fallback;
       window.GM_setValue = (key, value) => localStorage.setItem(key, value);
       window.GM_xmlhttpRequest = (options) => window.setTimeout(() => {
+        const url = new URL(options.url);
+        let data;
+        if (url.pathname.endsWith("/lessonData_2026-2027_1.json")) data = [
+          { jxb_id: "fixture-finder-1", kch: "TEST1002", kcmc: "时间冲突示例", kcxzmc: "通识核心课程", jsxx: "测试教师乙", xqmc: "闵行", sksj: "星期二第3-4节{1-16周}" },
+          { jxb_id: "fixture-finder-2", kch: "TEST2001", kcmc: "多教学班示例", kcxzmc: "公共选修课", jsxx: "测试教师丁2", xqmc: "闵行", sksj: "星期二第1节,3节{17-18周}" },
+        ];
+        if (url.pathname === "/api/course/filter") data = { categories: [{ name: "通识核心课程" }, { name: "公共选修课" }] };
+        if (url.pathname === "/api/course/" && url.searchParams.has("categories")) data = { total: 1, items: [
+          { code: "TEST1002", rating: { avg: 4.9, count: 8, score: 4.7 } },
+        ] };
+        if (url.pathname === "/api/course/" && url.searchParams.get("q") === "TEST2001") data = { total: 1, items: [
+          { id: 2001, code: "TEST2001", name: "多教学班示例", rating: { avg: 3.5, count: 20 } },
+        ] };
+        if (url.pathname === "/api/course/" && url.searchParams.get("q") === "多教学班示例") data = { total: 1, items: [
+          { id: 2002, code: "OLD2001", name: "多教学班示例", rating: { avg: 4.5, count: 1 } },
+        ] };
+        if (url.pathname === "/api/course/2002/review") data = { total: 1, items: [
+          { rating: 4.5, created_at: new Date(Date.now() - 400 * 86400000).toISOString() },
+        ] };
+        if (url.pathname === "/api/course/2001/review" && url.searchParams.get("order_by") === "created_at") {
+          data = { total: 20, items: [] };
+          for (let i = 0; i < 20; i += 1) {
+            const recent = i < 8;
+            data.items.push({ rating: recent ? 2 : 4.5, created_at: new Date(Date.now() - (recent ? 30 : 400) * 86400000).toISOString() });
+          }
+        }
+        if (data) {
+          options.onload({ status: 200, responseText: JSON.stringify(data) });
+          return;
+        }
         if (options && options.onerror) options.onerror({ status: 0 });
       }, 0);
       window.open = () => null;
       window.fetch = async (url, options = {}) => {
         const value = String(url || "");
+        if (value.includes("xskbcx_cxXsgrkb")) {
+          const body = new URLSearchParams(options.body);
+          if (options.method !== "POST" || body.get("xnm") !== "2025" || body.get("xqm") !== "12") return new Response("", { status: 400 });
+          return new Response(JSON.stringify({
+            xsxx: { XNM: "2025", XQM: "12", XH: "fixture-student" },
+            kbList: [{ kch: "TEST9003", sxbj: "1" }, { kch: "TEST9003", sxbj: "1" }, { kch: "TEST9004", sxbj: "0" }],
+          }));
+        }
         if (value.includes("doType=query")) {
           if (String(options.method || "GET").toUpperCase() !== "POST") return new Response("", { status: 405 });
+          if (value.includes("xkmdcx_cxXkmdcxIndex")) {
+            const body = new URLSearchParams(options.body);
+            if (body.get("xnm") === "2025" && body.get("xqm") === "12" && body.get("kch") === "TEST9003") {
+              return new Response(JSON.stringify({ items: [
+                { kch: "TEST9003", xh: "fixture-student", kcgsmc: "自然科学", xf: "1" },
+              ] }));
+            }
+            if (body.get("xnm") !== "2026" || body.get("xqm") !== "3" || body.get("kch") !== "TEST9001") return new Response("", { status: 400 });
+            return new Response(JSON.stringify({ items: [
+              { kch: "TEST9001", xh: "fixture-other", kcgsmc: "自然科学", xf: "4" },
+              { kch: "TEST9001", xh: "fixture-student", kcgsmc: "自然科学", xf: "2" },
+            ] }), { status: 200 });
+          }
+          if (value.includes("ckDynamicGridData")) {
+            const group = new URL(value, "https://fixture.invalid").searchParams.get("xfyqjd_id");
+            const groups = {
+              required: [{ kch: "TEST1001", kcmc: "单教学班示例", bzxx: "在修", jyxdxnmc: "2026-2027", jyxdxqmc: "1", xf: "2" }, { kch: "TEST9003", xf: "2" }],
+              limited: [{ kch: "TEST1002", kcmc: "时间冲突示例", bzxx: "未修", xf: "2" }],
+              cross: [{ kch: "TEST1003", kcmc: "长文本布局示例", xf: "2" }],
+              elective: [{ kch: "TEST2001", kcmc: "多教学班示例" }],
+            };
+            if (groups[group]) return Response.json({ items: groups[group] });
+          }
+          if (value.includes("ckDynamicGridData")) return new Response(JSON.stringify({ items: [
+            { kch: "TEST1010", jyxdxnmc: "2026-2027", jyxdxqmc: "1", xdzt: "1", xf: "1" },
+            { kch: "TEST1011", jyxdxnmc: "2026-2027", jyxdxqmc: "2", xdzt: "1", xf: "2" },
+          ] }), { status: 200 });
           return new Response(JSON.stringify({ items: [
+            { level3: '<a href="#core">专业核心类</a>(15 / 8)', level4: '<a href="#required">必修</a>', yqzdxf: 10, hdxf: 6 },
+            { level4: '<a href="#limited">限选</a>', yqzdxf: 6, hdxf: 4 },
+            { level3: "专业方向类", level4: "选修", level4_id: "elective", yqzdxf: 6, hdxf: 0 },
+            { level3: "电子信息科学类交叉模块", level3_id: "cross", yqzdxf: 0, hdxf: 0 },
             { level3: '<a href="#general">通识核心类模块</a>(8 / 6)', level4: '<a href="#humanities">人文学科</a>', yqzdxf: "2", hdxf: "2", hmxf: "0" },
             { level3: "", level4: '<a href="#science">自然科学</a>', yqzdxf: "2", hdxf: "0", hmxf: "0" },
           ] }), { status: 200, headers: { "Content-Type": "application/json" } });

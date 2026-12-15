@@ -2,18 +2,20 @@
 // @name         SJTU Course Assistant Plus
 // @name:zh-CN   交大选课助手+
 // @namespace    https://course.sjtu.plus/
-// @version      0.10.1-rc.1
-// @description  Enhance SJTU course selection with saved filter conditions, conflict filtering, jCourse reviews, and manageable LLM summary providers.
-// @description:zh-CN  增强交大选课页面，支持筛选条件、冲突筛选、选课社区评价和可管理的 LLM 总结来源。
+// @version      1.0.0
+// @description  Enhance SJTU course selection with curriculum labels, saved filters, conflict filtering, jCourse reviews, and manageable LLM summary providers.
+// @description:zh-CN  增强交大选课页面，支持培养方案标注、筛选条件、冲突筛选、选课社区评价和可管理的 LLM 总结来源。
 // @author       Codex
 // @license      UNLICENSED
 // @supportURL   https://github.com/yingyx/sjtu-user-scripts/issues
 // @match        https://i.sjtu.edu.cn/xsxk/zzxkyzb_cxZzxkYzbIndex.html?*
+// @match        https://i.sjtu.edu.cn/xsxk/tjxkbkk_cxTjxkBkkIndex.html?*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @run-at       document-idle
 // @connect      course.sjtu.plus
+// @connect      geek.sjtu.edu.cn
 // @connect      api.deepseek.com
 // @connect      *
 // ==/UserScript==
@@ -22,6 +24,18 @@
   "use strict";
 
   const COURSE_API_BASE = "https://course.sjtu.plus/api";
+  const RECOMMENDED_TIMETABLE_PATH = "/xsxk/tjxkbkk_cxTjxkBkkIndex.html";
+  const FINDER_RATINGS_CACHE_KEY = "finder-ratings-v3";
+  const COMMUNITY_RETRY_DELAY_MS = 15000;
+  const COMMUNITY_TIMEOUT_MS = 5000;
+  const RECENT_RATING_DAYS = 365;
+  const RECENT_RATING_MIN_COUNT = 8;
+  const MIN_RATING_SAMPLE = 5;
+  const CAMPUS_CHAT_STREAM_IDLE_MS = 45000;
+  const CAMPUS_CHAT_MAX_GENERATION_MS = 240000;
+  const REVIEWERS_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="6" cy="5" r="2"/><path d="M2 13v-1a4 4 0 0 1 8 0v1m1-9.9a2 2 0 0 1 0 3.8m1 2a3 3 0 0 1 2 2.9V13"/></svg>';
+  const COURSE_PLUS_DATA = "https://geek.sjtu.edu.cn/course-plus-data";
+  const CAMPUS_CHAT_ORIGIN = "https://chat.sjtu.edu.cn";
   const SETTINGS_KEY = "sjtuCoursePlus.settings.v2";
   const JCACHE_KEY = "sjtuCoursePlus.jcourseCache.v2";
   const LCACHE_KEY = "sjtuCoursePlus.llmCache.v2";
@@ -33,6 +47,10 @@
   const EXPAND_WAIT_INTERVAL_MS = 150;
   const ACADEMIC_PROGRESS_PAGE = "/xjyj/xsxyqk_ckXsXyxxHtmlView.html?gnmkdm=N551225&layout=default";
   const ACADEMIC_PROGRESS_API = "/xjyj/xsxyqk_ckXsXyxxHtmlView.html?doType=query&xh_id=";
+  const COURSE_ROSTER_API = "/xkcx/xkmdcx_cxXkmdcxIndex.html?doType=query&gnmkdm=N255010";
+  const PERSONAL_TIMETABLE_API = "/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151";
+  const TERM_CODES = { 1: "3", 2: "12", 3: "16" };
+  const CREDIT_DISCLAIMER = "学分提示仅供参考，是否达标以教务审核为准。";
   const GENERAL_EDUCATION_SECTION = "通识核心类模块";
   const DEFAULT_DIMENSIONS = [
     { type: "yesno", label: "是否点名", note: "若能判断线上/线下，必须说明线上或线下" },
@@ -47,8 +65,19 @@
     model: "deepseek-v4-flash",
     builtIn: true,
   };
+  const CAMPUS_CHAT_PROVIDER = {
+    id: "sjtu-chat",
+    label: "交大对话（网页登录）",
+    endpoint: `${CAMPUS_CHAT_ORIGIN}/api/chat/completions`,
+    key: "",
+    model: "",
+    builtIn: true,
+  };
 
   const state = {
+    updateChecked: false,
+    rowSchedules: new WeakMap(),
+    cacheWriteTimer: 0,
     scanTimer: 0,
     observer: null,
     selectedSlots: [],
@@ -57,6 +86,13 @@
     jcourseCache: loadJson(JCACHE_KEY, {}),
     llmCache: loadJson(LCACHE_KEY, {}),
     activeRequests: new Map(),
+    applyingPreset: false,
+    progressCheck: null,
+    progressRequest: null,
+    plan: null,
+    finderRatings: null,
+    communityRetryAt: 0,
+    campusChatModel: "",
     errorCount: 0,
     zeroDomReported: false,
     noticeTimer: 0,
@@ -80,10 +116,18 @@
   }
 
   function boot() {
+    window.addEventListener("pagehide", () => {
+      if (state.cacheWriteTimer) flushCommunityCache();
+    });
     ensureToolbar();
-    document.addEventListener("click", preserveOtherExpandedCourses, true);
+    if (!isRecommendedTimetable()) {
+      document.addEventListener("click", (event) => {
+        if (event.target.closest?.("[id^='tab_kklx_']")) scheduleScan();
+      }, true);
+      document.addEventListener("click", preserveOtherExpandedCourses, true);
+      ensureAutoLoadMore();
+    }
     observeDom();
-    ensureAutoLoadMore();
     scheduleScan();
     const delayedScans = [1000, 2500, 5000];
     for (let i = 0; i < delayedScans.length; i += 1) {
@@ -99,6 +143,10 @@
     };
   }
 
+  function isRecommendedTimetable() {
+    return location.pathname === RECOMMENDED_TIMETABLE_PATH;
+  }
+
   function loadSettings() {
     const saved = loadJson(SETTINGS_KEY, {});
     const providers = normalizeProviderSettings(saved);
@@ -110,6 +158,7 @@
     return {
       hideConflicts: Boolean(saved.hideConflicts),
       autoLoadMore: saved.autoLoadMore !== false,
+      planLabels: saved.planLabels !== false,
       summaryReviewLimit: normalizeReviewLimit(saved.summaryReviewLimit),
       activeProviderId,
       providers,
@@ -179,6 +228,7 @@
     const providerKeys = saved.providerKeys && typeof saved.providerKeys === "object" ? saved.providerKeys : {};
     const providerModels = saved.providerModels && typeof saved.providerModels === "object" ? saved.providerModels : {};
     const deepSeek = cloneProvider(BUILT_IN_PROVIDER);
+    const campusChat = cloneProvider(CAMPUS_CHAT_PROVIDER);
     deepSeek.key = typeof providerKeys.deepseek === "string" ? providerKeys.deepseek : "";
     const oldModel = typeof providerModels.deepseek === "string" ? providerModels.deepseek.trim() : "";
     if (oldModel && oldModel !== "deepseek-chat") deepSeek.model = oldModel;
@@ -190,11 +240,13 @@
       if (normalized.id === "deepseek") {
         deepSeek.key = normalized.key;
         deepSeek.model = normalized.model || deepSeek.model;
+      } else if (normalized.id === campusChat.id) {
+        campusChat.model = normalized.model;
       } else if (!providerIdExists(out, normalized.id)) {
         out.push(normalized);
       }
     }
-    return [deepSeek].concat(out);
+    return [deepSeek, campusChat].concat(out);
   }
 
   function normalizeProvider(value, index) {
@@ -297,6 +349,16 @@
     }
   }
 
+  function scheduleCommunityCacheWrite() {
+    if (!state.cacheWriteTimer) state.cacheWriteTimer = window.setTimeout(flushCommunityCache, 600);
+  }
+
+  function flushCommunityCache() {
+    window.clearTimeout(state.cacheWriteTimer);
+    state.cacheWriteTimer = 0;
+    saveJson(JCACHE_KEY, state.jcourseCache);
+  }
+
   function saveJson(key, value) {
     GM_setValue(key, JSON.stringify(value));
   }
@@ -319,9 +381,9 @@
         font-size: 12px;
       }
       .jcp-toolbar button, .jcp-panel button, .jcp-summary-btn {
-        border: 1px solid #adadad;
+        border: 1px solid #c5d5e2;
         background: #fff;
-        color: #333;
+        color: #295977;
         border-radius: 3px;
         padding: 3px 7px;
         line-height: 1.35;
@@ -333,29 +395,37 @@
         background: #337ab7;
         color: #fff;
       }
-      .jcp-community-link {
-        display: inline-block;
-        margin-left: 6px;
-        border: 1px solid #adadad;
+      .jcp-community-link, .jcp-summary-btn.jcp-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        box-sizing: border-box;
+        min-height: 24px;
+        border: 1px solid #c5d5e2;
         background: #fff;
         color: #337ab7;
         border-radius: 3px;
-        padding: 3px 7px;
+        padding: 2px 6px;
         line-height: 1.35;
         font-size: 12px;
+        white-space: nowrap;
         text-decoration: none;
         vertical-align: middle;
       }
-      .jcp-community-link:hover {
+      .jcp-summary-btn.jcp-primary { background: #edf5fb; }
+      .jcp-community-link:hover, .jcp-summary-btn.jcp-primary:hover:not(:disabled) {
         color: #23527c;
+        border-color: #9ebbd2;
+        background: #e5f0f8;
         text-decoration: none;
       }
       .jcp-community-link::after {
-        content: "↗";
-        display: inline-block;
-        margin-left: 4px;
-        font-size: 11px;
-        transform: translateY(-1px);
+        content: "";
+        flex: 0 0 11px;
+        height: 11px;
+        background: currentColor;
+        mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 2.5h4.5V7m0-4.5L7 9m-.5-5.5h-3v9h9v-3'/%3E%3C/svg%3E") center / contain no-repeat;
       }
       .jcp-toolbar button:disabled, .jcp-summary-btn:disabled {
         cursor: default;
@@ -411,24 +481,31 @@
       .jcp-selected-tag { border-color: #bce8f1; background: #eef9ff; color: #245269; }
       .jcp-conflict-details {
         position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: auto;
+        white-space: nowrap;
         overflow: visible;
         font-family: inherit;
         line-height: 1.4;
         cursor: pointer;
       }
       .jcp-conflict-details::after {
-        content: "›";
-        display: inline-block;
-        margin-left: 4px;
-        font-size: 13px;
-        transform: rotate(90deg);
+        content: "";
+        width: 5px;
+        height: 5px;
+        margin: -2px 2px 0 6px;
+        border-right: 1px solid currentColor;
+        border-bottom: 1px solid currentColor;
+        transform: rotate(45deg);
       }
       .jcp-conflict-popover {
         display: none;
         position: absolute;
         z-index: 1060;
         top: calc(100% + 6px);
-        right: 0;
+        right: var(--jcp-popover-right, 0px);
         width: max-content;
         min-width: 220px;
         max-width: min(360px, 80vw);
@@ -468,69 +545,207 @@
       tr.jcp-row-conflict { background: #fff4f4 !important; }
       tr.jcp-row-selected { background: #eef9ff !important; }
       .jcp-hidden-conflict { display: none !important; }
-      .panel-heading.kc_head {
+      .panel-heading[data-jcp-course-heading] {
         position: relative;
-        padding-right: 360px;
-        min-height: 42px;
-        box-sizing: border-box;
-      }
-      .panel-heading.kc_head .panel-title {
-        min-height: 28px;
-      }
-      .jcp-info { margin-left: 4px; }
-      .jcp-heading-right {
-        position: absolute;
-        top: 7px;
-        right: 10px;
         display: flex;
         align-items: center;
-        gap: 6px;
-        width: 340px;
         flex-wrap: wrap;
+        gap: 6px 12px;
+        box-sizing: border-box;
+        height: auto;
+        min-height: 36px;
+      }
+      .panel-heading[data-jcp-course-heading] > .panel-title {
+        flex: 1 1 22rem;
+        min-width: 0;
+        padding-right: 0;
+        line-height: 1.55;
+        overflow-wrap: anywhere;
+      }
+      /* Keep the native toggle in its own column, even on pages with absolute positioning. */
+      .panel-heading[data-jcp-course-heading]:has(> .expand_close) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto max-content;
+        padding-right: 12px !important;
+      }
+      .panel-heading[data-jcp-course-heading] > .expand_close {
+        grid-area: 1 / 3;
+        position: static !important;
+        inset: auto !important;
+        margin: 0 !important;
+        transform: none !important;
+        align-self: center;
+        justify-self: center;
+      }
+      .panel-heading[data-jcp-course-heading] > .jcp-heading-summary-line { grid-column: 1 / -1; }
+      .panel-heading[data-jcp-course-heading]:has(.expand_close):not(:has(> .expand_close)) {
+        padding-right: 48px !important;
+      }
+      .panel-heading[data-jcp-course-heading] :not(.jcp-heading-right) .expand_close {
+        right: 12px !important;
+        left: auto !important;
+      }
+      .jcp-heading-right {
+        grid-area: 1 / 2;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding: 0;
+        margin-left: auto;
         justify-content: flex-end;
-        z-index: 2;
-        pointer-events: none;
       }
-      .jcp-heading-right .jcp-badge,
-      .jcp-heading-right .jcp-community-link,
-      .jcp-heading-right .jcp-summary-btn {
-        margin-left: 0;
-        pointer-events: auto;
+      .panel-heading[data-jcp-course-heading] span.jcp-plan-label,
+      #tjkbtable .jcp-plan-label {
+        display: inline-block;
+        vertical-align: middle;
+        margin: 0 5px;
+        padding: 1px 6px;
+        border: 1px solid currentColor;
+        border-radius: 4px;
+        background: #f5f9fc;
+        color: #42617a;
+        font: 12px/1.45 "Microsoft YaHei", sans-serif;
+        white-space: normal;
+        cursor: help;
       }
+      .jcp-plan-label::before { content: attr(data-label); }
+      .jcp-plan-label:not([data-balance=""])::after {
+        content: attr(data-balance);
+        display: inline-block;
+        margin-left: 6px;
+        padding-left: 6px;
+        border-left: 1px solid #b7cbd7;
+        font-weight: 500;
+      }
+      #tjkbtable a[data-jcp-choice] { border-radius: 3px; box-decoration-break: clone; }
+      #tjkbtable a[data-jcp-choice="已选"] { background-color: #d9f2df !important; color: #215c39 !important; }
+      #tjkbtable a[data-jcp-choice="已选"]::after { content: " ✓"; font-weight: bold; }
+      #tjkbtable a[data-jcp-choice="未选"] { background-color: #eef3f8 !important; color: #345f82 !important; }
+      #tjkbtable a[data-jcp-choice]:hover { text-decoration: underline; }
+      .panel-heading[data-jcp-course-heading] span.jcp-plan-label[data-label="交叉模块"],
+      #tjkbtable span.jcp-plan-label[data-label="交叉"] { color: #654797; background: #f5efff; }
+      :is(.panel-heading[data-jcp-course-heading], #tjkbtable) span.jcp-plan-label[data-kind="必修"] { color: #245c96; background: #edf6ff; }
+      :is(.panel-heading[data-jcp-course-heading], #tjkbtable) span.jcp-plan-label[data-kind="限选"] { color: #875311; background: #fff6df; }
+      :is(.panel-heading[data-jcp-course-heading], #tjkbtable) span.jcp-plan-label[data-kind="选修"] { color: #176e65; background: #edf9f6; }
+      #tjkbtable a span.jcp-plan-label {
+        margin: 0 3px 0 0;
+        padding: 0 2px;
+        font-size: 11px;
+        line-height: 15px;
+        vertical-align: 1px;
+        cursor: inherit;
+      }
+      .jcp-plan-info { color: #517084; font-size: 12px; }
+      .jcp-plan-info:empty { display: none; }
+      .jcp-heading-right:empty { display: none; }
+      .panel-heading[data-jcp-course-heading] .jcp-heading-right > .jcp-heading-status {
+        order: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        min-height: 24px;
+        min-width: 8.5em;
+        margin: 0;
+        padding: 2px 5px;
+        font: 12px/1.35 "Microsoft YaHei", sans-serif;
+        white-space: nowrap;
+      }
+      .jcp-review-actions {
+        display: inline-flex;
+        align-items: stretch;
+        font: 12px/1.35 "Microsoft YaHei", sans-serif;
+      }
+      .panel-heading[data-jcp-course-heading] span.jcp-review-actions,
+      .panel-heading[data-jcp-course-heading] .jcp-summary-card span { padding: 0; }
+      .panel-heading[data-jcp-course-heading] .jcp-conflict-popover { padding: 9px 11px; }
+      .jcp-review-actions > button.jcp-summary-btn {
+        margin: 0;
+        padding: 2px 8px;
+        font: inherit;
+        white-space: nowrap;
+        color: #286090;
+        background: #fff;
+        border-color: #bfd3e1;
+        border-radius: 0 4px 4px 0;
+      }
+      .jcp-review-actions > button.jcp-score-button {
+        border-radius: 4px 0 0 4px;
+        margin-right: -1px;
+      }
+      .jcp-review-actions > button.jcp-summary-btn:is(:hover,:focus-visible) { background: #edf6fd; z-index: 1; }
+      .jcp-heading-right .jcp-community-link, .jcp-row-summary-wrap .jcp-community-link {
+        color: #27648e;
+        background: transparent;
+        border: none;
+        padding: 2px;
+        font: 12px/1.35 "Microsoft YaHei", sans-serif;
+      }
+      .jcp-heading-right .jcp-community-link:hover, .jcp-row-summary-wrap .jcp-community-link:hover { text-decoration: underline; }
+      @container (max-width: 810px) {
+        .panel-heading[data-jcp-course-heading]:has(> .expand_close) {
+          grid-template-columns: minmax(0, 1fr) max-content;
+        }
+        .panel-heading[data-jcp-course-heading] > .expand_close { grid-column: 2; }
+        .panel-heading[data-jcp-course-heading] > .jcp-heading-right {
+          grid-area: 2 / 1 / 3 / -1;
+          margin: 0;
+          justify-content: flex-start;
+        }
+        .panel-heading[data-jcp-course-heading] .jcp-heading-right > .jcp-heading-status { margin-left: auto; }
+      }
+      .panel:has(> [data-jcp-course-heading]) { container-type: inline-size; }
+      .jcp-heading-status.jcp-warning { color: #526570; background: #fff; border-color: #c5d5e2; }
+      .jcp-score { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+      .jcp-score-count { display: inline-flex; align-items: center; gap: 2px; color: #576976; font-size: 11px; }
+      .jcp-score-warning { display: block; margin-top: 2px; color: #8a5b12; font-size: 11px; white-space: nowrap; }
+      .jcp-score-sample { color: #815417; font-size: 11px; font-weight: normal; white-space: nowrap; }
+      .panel-heading[data-jcp-course-heading] > span.jcp-heading-right,
+      .panel-heading[data-jcp-course-heading] .jcp-score-button span { padding: 0; }
+      button.jcp-summary-btn.jcp-score-button {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-height: 24px;
+        padding: 2px 6px;
+        color: #337ab7;
+        border-color: #c5d5e2;
+      }
+      button.jcp-score-button:hover:not(:disabled) { color: #23527c; background: #e5f0f8; border-color: #9ebbd2; }
       .jcp-heading-summary-line,
       .jcp-row-summary-card {
-        clear: both;
+        flex: 1 0 100%;
         width: 100%;
-        margin-top: 8px;
-        padding: 10px 12px;
+        padding: 6px 8px;
         box-sizing: border-box;
-        border: 1px solid #d8e7d3;
-        border-left: 4px solid #5cb85c;
-        border-radius: 5px;
-        background: #fbfef9;
-        color: #334533;
-        font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
-        font-size: 13px;
+        border: 1px solid #d5e1ea;
+        border-radius: 4px;
+        background: #fff;
+        color: #333;
+        font-size: 12px;
         font-weight: 400;
-        line-height: 1.65;
+        line-height: 1.45;
         text-align: left;
       }
       .jcp-summary-card * { box-sizing: border-box; }
       .jcp-summary-card-head {
         display: flex;
         align-items: center;
-        gap: 8px;
-        margin-bottom: 8px;
-        color: #356635;
+        flex-wrap: wrap;
+        gap: 2px 8px;
+        margin-bottom: 3px;
+        color: #245269;
       }
-      .jcp-summary-card-head strong { font-size: 13px; }
-      .jcp-summary-context { color: #71806d; font-weight: 400; }
+      .jcp-summary-card-head strong { font-size: inherit; }
+      .jcp-summary-context { color: #576976; font-weight: 400; }
       .jcp-summary-state {
         display: flex;
         align-items: center;
         gap: 7px;
-        min-height: 28px;
-        color: #677565;
+        color: #576976;
       }
       .jcp-summary-state.jcp-summary-error { color: #a94442; }
       .jcp-summary-loading-dots {
@@ -543,7 +758,7 @@
         width: 5px;
         height: 5px;
         border-radius: 50%;
-        background: #69a968;
+        background: #337ab7;
         animation: jcp-pulse 1.1s ease-in-out infinite;
       }
       .jcp-summary-loading-dots span:nth-child(2) { animation-delay: 0.14s; }
@@ -551,63 +766,51 @@
       @keyframes jcp-pulse { 0%, 60%, 100% { opacity: 0.28; } 30% { opacity: 1; } }
       .jcp-summary-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-        gap: 10px;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+        gap: 3px 10px;
       }
       .jcp-summary-item {
-        display: block;
         min-width: 0;
-        min-height: 60px;
-        padding: 10px 11px;
-        border: 1px solid #deecd9;
-        border-radius: 5px;
-        background: #f1f8ef;
+        padding: 4px 0 1px;
+        border-top: 1px solid #e7edf2;
       }
       .jcp-summary-item-label {
-        display: block;
-        color: #687864;
-        font-size: 12px;
-        line-height: 1.4;
+        margin-right: 5px;
+        color: #526570;
+        font-weight: 600;
       }
       .jcp-summary-item-value {
-        display: block;
-        min-width: 0;
-        margin-top: 4px;
-        color: #274d27;
-        font-size: 13px;
-        font-weight: 500;
-        line-height: 1.65;
         overflow-wrap: anywhere;
       }
       .jcp-summary-meta {
         display: flex;
         flex-wrap: wrap;
         gap: 5px;
-        margin-top: 8px;
-      }
-      .jcp-summary-meta .jcp-badge { margin: 0; background: #fff; }
-      .jcp-row-summary-wrap {
-        display: grid;
-        grid-template-columns: repeat(2, 78px);
-        align-items: center;
-        justify-content: flex-end;
-        gap: 6px;
         margin-top: 4px;
       }
-      .jcp-action-cell { min-width: 176px; }
-      .jcp-row-summary-wrap .jcp-community-link,
-      .jcp-row-summary-wrap .jcp-summary-btn {
-        display: inline-flex;
+      .jcp-summary-meta:empty { display: none; }
+      .jcp-summary-meta .jcp-badge { margin: 0; background: #fff; }
+      .jcp-row-summary-wrap {
+        display: flex;
+        flex-direction: column;
         align-items: center;
-        justify-content: center;
-        width: 78px;
-        min-height: 28px;
-        margin: 0;
-        padding: 4px 7px;
-        white-space: nowrap;
+        gap: 2px;
+        margin-top: 4px;
       }
+      .jcp-action-cell { text-align: center; min-width: 120px; }
+      .jcp-action-cell .jcp-review-actions { min-width: max-content; }
+      .panel-body.table-responsive table:has(.jcp-action-cell) { min-width: 840px; }
+      .jcp-row-summary-wrap .jcp-review-actions > button { padding-inline: 5px; }
+      .jcp-action-cell .jcp-row-status { margin: 4px auto 0; }
+      .jcp-summary-card .jcp-summary-card-head { background: #f5f9fc; margin: -6px -8px 6px; padding: 5px 8px; }
+      .jcp-summary-card .jcp-summary-dismiss {
+        margin-left: auto; border: 0; background: transparent; color: #526e80;
+        font: 16px/1 sans-serif; padding: 1px 4px; cursor: pointer;
+      }
+      .jcp-summary-card .jcp-summary-dismiss:hover { background: #dfebf4; color: #245269; }
+      .jcp-summary-card[hidden], .jcp-row-summary-detail[hidden] { display: none !important; }
       tr.jcp-row-summary-detail > td {
-        padding: 0 12px 12px !important;
+        padding: 0 8px 6px !important;
         border-top: 0 !important;
         background: #f8fbfd;
       }
@@ -688,7 +891,6 @@
       .jcp-toolbar {
         position: relative;
         border-color: #d9e4ec;
-        border-left: 4px solid #337ab7;
         border-radius: 5px;
         background: linear-gradient(135deg, #fbfdff 0%, #f3f8fc 100%);
         box-shadow: 0 1px 3px rgba(34, 78, 112, 0.08);
@@ -701,9 +903,7 @@
         height: 20px;
         align-items: center;
         justify-content: center;
-        border-radius: 50%;
-        background: #337ab7;
-        color: #fff;
+        color: #337ab7;
         font-size: 11px;
       }
       .jcp-toolbar-spacer { flex: 1 1 auto; }
@@ -726,7 +926,10 @@
       .jcp-panel-mask { background: rgba(23, 38, 50, 0.26); backdrop-filter: blur(1px); }
       .jcp-panel {
         top: 5vh;
-        right: max(24px, calc((100vw - 1040px) / 2));
+        left: 0;
+        right: 0;
+        margin: 0 auto;
+        box-sizing: border-box;
         width: min(760px, calc(100vw - 48px));
         max-height: 90vh;
         overflow: auto;
@@ -735,6 +938,20 @@
         box-shadow: 0 12px 38px rgba(18, 48, 68, 0.25);
         padding: 0;
       }
+      .jcp-panel button:not(:disabled):not(.jcp-primary):hover,
+      .jcp-toolbar button:not(:disabled):not(.jcp-primary):hover { background: #edf6fc; border-color: #94b9d6; }
+      .jcp-panel button.jcp-primary:hover, .jcp-toolbar button.jcp-primary:hover { background: #286090; }
+      .jcp-panel :focus-visible, .jcp-toolbar :focus-visible { outline: 2px solid #337ab7; outline-offset: 2px; }
+      dialog.jcp-update { inset: 0; margin: auto; width: min(520px, calc(100vw - 32px)); }
+      dialog.jcp-update::backdrop { background: rgba(23, 38, 50, 0.3); }
+      .jcp-update h4 small { color: #607989; font-size: 12px; }
+      .jcp-update .jcp-panel-body { padding: 4px 18px; }
+      .jcp-update .jcp-panel-body > div { display: grid; grid-template-columns: 7em 1fr; line-height: 1.65; color: #465d6b; padding: 12px 0; }
+      .jcp-update .jcp-panel-body > div:only-child { display: block; }
+      .jcp-update .jcp-panel-body > div + div { border-top: 1px solid #e7eef3; }
+      .jcp-update strong { color: #245269; }
+      .jcp-update .jcp-panel-footer { align-items: center; flex-wrap: wrap; }
+      .jcp-update a { color: #337ab7; font-size: 12px; }
       .jcp-panel-header {
         position: sticky;
         top: 0;
@@ -751,9 +968,18 @@
       .jcp-section { padding: 16px 0 2px; }
       .jcp-section + .jcp-section { margin-top: 14px; border-top: 1px solid #dbe5ec; }
       .jcp-section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-      .jcp-section-title h5 { margin: 0; font-size: 14px; color: #333; }
+      .jcp-section-title h5 { margin: 0; font-size: 14px; color: #245269; }
       .jcp-section-actions { display: flex; align-items: center; gap: 6px; }
-      .jcp-setting-stack { display: grid; gap: 8px; margin-top: 10px; }
+      .jcp-setting-stack, .jcp-preset-list, .jcp-recommendation-list {
+        display: grid;
+        margin-top: 9px;
+        border: 1px solid #dbe5ec;
+        border-radius: 5px;
+        overflow: hidden;
+      }
+      .jcp-setting-option + .jcp-setting-option, .jcp-preset-card + .jcp-preset-card,
+      .jcp-recommendation-card + .jcp-recommendation-card { border-top: 1px solid #e4edf3; }
+      .jcp-setting-option:hover, .jcp-preset-card:hover, .jcp-recommendation-card:hover { background: #f5faff; }
       .jcp-setting-option {
         display: flex !important;
         align-items: center;
@@ -761,16 +987,14 @@
         gap: 18px;
         margin: 0 !important;
         padding: 10px 11px;
-        border: 1px solid #d8e1e8;
-        border-radius: 6px;
-        background: #fbfcfd;
+        background: #fff;
         font-weight: 400 !important;
         cursor: pointer;
       }
       .jcp-setting-copy { min-width: 0; }
       .jcp-setting-copy strong { display: block; color: #334; font-size: 13px; }
       .jcp-setting-copy small { display: block; margin-top: 2px; color: #71808a; font-size: 12px; font-weight: 400; line-height: 1.5; }
-      .jcp-setting-option input[type="checkbox"] { flex: 0 0 auto; margin: 0; }
+      .jcp-setting-option input[type="checkbox"] { flex: 0 0 auto; margin: 0; accent-color: #337ab7; width: 15px; height: 15px; }
       .jcp-field-grid { display: grid; grid-template-columns: minmax(0, 1fr) 180px; gap: 10px 12px; margin-top: 10px; }
       .jcp-field-grid label { margin: 0; color: #667782; font-size: 12px; font-weight: 500; }
       .jcp-field-grid input { margin-top: 4px; }
@@ -803,19 +1027,15 @@
       }
       .jcp-preset-create label { margin: 0; color: #667782; font-size: 12px; font-weight: 500; }
       .jcp-preset-create input { margin-top: 4px; }
-      .jcp-preset-list,
-      .jcp-recommendation-list { display: grid; gap: 8px; margin-top: 9px; }
+      .jcp-recommendation-list:empty { display: none; }
       .jcp-preset-card,
       .jcp-recommendation-card {
         display: flex;
         align-items: center;
         gap: 10px;
         padding: 10px 11px;
-        border: 1px solid #d8e1e8;
-        border-radius: 6px;
-        background: #fff;
       }
-      .jcp-recommendation-card { border-color: #cfe3cf; background: #fbfef9; }
+      .jcp-recommendation-card { background: #fbfdff; }
       .jcp-preset-main { flex: 1 1 auto; min-width: 0; }
       .jcp-preset-main strong { display: block; color: #245269; font-size: 13px; }
       .jcp-recommendation-card .jcp-preset-main strong { color: #356635; }
@@ -823,8 +1043,7 @@
       .jcp-preset-actions { display: flex; flex: 0 0 auto; gap: 6px; }
       .jcp-preset-empty {
         padding: 12px;
-        border: 1px dashed #ccd7df;
-        border-radius: 6px;
+        border: 0;
         color: #71808a;
         text-align: center;
         background: #fafcfd;
@@ -840,6 +1059,37 @@
         font-weight: 400;
       }
       .jcp-recommendation-status { margin: 8px 0 0; }
+      #xskbtable td.jcp-finder-cell { position: relative; }
+      #xskbtable button.jcp-finder-trigger {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: grid;
+        place-items: center;
+        background: transparent;
+        color: #245269;
+        border: 0;
+        margin: 0;
+        padding: 0;
+      }
+      #xskbtable .jcp-finder-trigger svg { display: block; opacity: 0; }
+      #xskbtable button.jcp-finder-trigger:hover,
+      #xskbtable button.jcp-finder-trigger:focus-visible {
+        background: rgba(255, 255, 255, .82);
+      }
+      #xskbtable .jcp-finder-trigger:hover svg,
+      #xskbtable .jcp-finder-trigger:focus-visible svg { opacity: 1; }
+      .jcp-finder-panel { width: min(950px, calc(100vw - 32px)); }
+      .jcp-finder-results { overflow-x: auto; }
+      .jcp-finder-table { width: 100%; margin: 8px 0 0; font-size: 12px; }
+      .jcp-finder-table td, .jcp-finder-table th { padding: 8px; vertical-align: middle; }
+      .jcp-finder-table td:first-child { min-width: 125px; }
+      .jcp-finder-table small { display: block; color: #637581; }
+      .jcp-finder-table .jcp-finder-schedule { width: 1%; text-align: center; white-space: nowrap; }
+      .jcp-finder-actions { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+      .jcp-panel .jcp-finder-actions > button { min-height: 24px; padding: 2px 6px; }
+      .jcp-finder-conflict { color: #a33a2d; }
       .jcp-panel-footer {
         position: sticky;
         bottom: 0;
@@ -854,46 +1104,104 @@
       .jcp-icon-close { border: 0 !important; background: transparent !important; font-size: 18px !important; color: #71808a !important; }
       @media (max-width: 760px) {
         .jcp-toolbar-spacer { display: none; }
-        .panel-heading.kc_head { padding-right: 12px; }
-        .jcp-heading-right { position: static; width: auto; justify-content: flex-start; margin-top: 6px; }
-        .jcp-provider-grid { grid-template-columns: 1fr; }
+        .jcp-status { order: 1; width: 100%; }
+        .jcp-toolbar-brand { margin-right: auto; }
+        .jcp-update .jcp-panel-body > div { grid-template-columns: 1fr; gap: 3px; }
+        .jcp-section-title, .jcp-provider-head, .jcp-section-actions { flex-wrap: wrap; }
+        .jcp-provider-grid { grid-template-columns: minmax(0, 1fr); }
         .jcp-field-grid { grid-template-columns: 1fr; }
         .jcp-field-help { grid-column: auto; }
         .jcp-cache-row { align-items: flex-start; flex-direction: column; }
         .jcp-preset-create { grid-template-columns: 1fr; }
         .jcp-preset-card, .jcp-recommendation-card { align-items: flex-start; flex-direction: column; }
         .jcp-preset-actions { width: 100%; }
-        .jcp-summary-grid { grid-template-columns: 1fr; }
       }
     `;
     document.documentElement.appendChild(style);
   }
 
+  function showUpdateGuide(preview = false) {
+    const version = typeof GM_info !== "undefined" && GM_info?.script?.version;
+    if (!version && !preview) return;
+    const key = "sjtuCoursePlus.lastVersion";
+    if (!preview) {
+      const previous = GM_getValue(key, "");
+      if (previous === version) return;
+      if (!previous && !GM_getValue(SETTINGS_KEY, "") && !Object.keys(state.jcourseCache).length && !Object.keys(state.llmCache).length) {
+        GM_setValue(key, version);
+        return;
+      }
+    }
+    const dialog = document.createElement("dialog");
+    dialog.className = "jcp-panel jcp-update";
+    dialog.setAttribute("aria-labelledby", "jcp-update-title");
+    dialog.innerHTML = `
+      <div class="jcp-panel-header">
+        <h4 id="jcp-update-title">交大选课助手+ ${preview ? "更新指引" : "已更新"} <small>${version ? "v" + escapeHtml(version) : ""}</small></h4>
+        <button type="button" class="jcp-icon-close" aria-label="关闭">×</button>
+      </div>
+      <div class="jcp-panel-body">
+        ${!version || version.split("-")[0] === "1.0.0" ? `
+          <div><strong>培养方案</strong>推荐课表用底色区分已选和未选。悬停在模块标签上，查看学分缺口及估算依据。</div>
+          <div><strong>按节次找课</strong>点击侧栏课表中的放大镜，按冲突和评分挑选通识或公选课。</div>
+          <div><strong>先看评分</strong>点击「查看评分」即可查看均分和人数，无需调用 AI。样本较少或近期评分变化较大时会有提示。</div>
+          <div><strong>使用交大对话</strong>登录交大对话后，在「设置」中选择该来源，即可用它总结评价。</div>
+          <div><strong>保存筛选条件</strong>在查询按钮旁选择「添加……」，还可按通识学分缺口创建条件。</div>
+        ` : '<div>请查看更新记录了解本次改动，在「设置」中调整课程列表和评价来源。</div>'}
+      </div>
+      <div class="jcp-panel-footer">
+        <a href="https://github.com/yingyx/sjtu-user-scripts/blob/main/scripts/sjtu-course-assistant-plus/CHANGELOG.md" target="_blank" rel="noopener noreferrer">更新记录 ↗</a>
+        <div class="jcp-actions">${preview ? "" : '<button type="button" class="jcp-settings">打开设置</button>'}<button type="button" class="jcp-primary" autofocus>知道了</button></div>
+      </div>`;
+    dialog.addEventListener("click", (event) => {
+      if (!event.target.closest("button")) return;
+      dialog.close();
+      if (event.target.closest(".jcp-settings")) openSettingsPanel();
+    });
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    if (!preview) GM_setValue(key, version);
+  }
+
   function ensureToolbar() {
-    if (document.querySelector(".jcp-toolbar")) {
-      ensurePresetQuickSelect();
-      return;
+    const recommended = isRecommendedTimetable();
+    const existing = document.querySelector(".jcp-toolbar");
+    const recommendedGrid = recommended ? document.querySelector("#courseGrid") || document.querySelector("#tjkbtable") : null;
+    if (recommended && !recommendedGrid) {
+      existing?.remove();
+      return false;
+    }
+    if (existing) {
+      if (!recommended) ensurePresetQuickSelect();
+      return true;
     }
     const toolbar = document.createElement("div");
     toolbar.className = "jcp-toolbar";
     toolbar.innerHTML = `
-      <strong class="jcp-toolbar-brand"><span class="jcp-toolbar-mark">+</span>交大选课助手+</strong>
+      <strong class="jcp-toolbar-brand"><span class="jcp-toolbar-mark"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5"/></svg></span>交大选课助手+</strong>
       <span class="jcp-muted jcp-status">准备扫描课程</span>
+      <span class="jcp-plan-info" role="status"></span>
       <span class="jcp-toolbar-spacer"></span>
-      <button type="button" class="jcp-presets">筛选条件</button>
+      ${recommended ? "" : '<button type="button" class="jcp-presets">筛选条件</button>'}
       <button type="button" class="jcp-primary jcp-rescan">重新扫描</button>
       <button type="button" class="jcp-settings">设置</button>
     `;
-    const target = document.querySelector("#searchBox") || document.querySelector("#contentBox") || document.querySelector(".tjxk_list") || document.body;
+    const searchBox = recommended ? null : document.querySelector("#searchBox");
+    const target = recommendedGrid || searchBox || document.querySelector("#contentBox, .tjxk_list") || document.body;
     if (target === document.body) {
       document.body.insertAdjacentElement("afterbegin", toolbar);
     } else {
-      target.insertAdjacentElement(target.id === "contentBox" || target.classList.contains("tjxk_list") ? "beforebegin" : "afterend", toolbar);
+      target.insertAdjacentElement(target === searchBox ? "afterend" : "beforebegin", toolbar);
     }
-    toolbar.querySelector(".jcp-presets").addEventListener("click", openPresetPanel);
-    toolbar.querySelector(".jcp-rescan").addEventListener("click", () => scanNow());
+    toolbar.querySelector(".jcp-presets")?.addEventListener("click", openPresetPanel);
+    toolbar.querySelector(".jcp-rescan").addEventListener("click", () => {
+      if (state.plan && !state.plan.loading && (state.plan.failed || !state.plan.previous)) state.plan = null;
+      scanNow();
+    });
     toolbar.querySelector(".jcp-settings").addEventListener("click", openSettingsPanel);
-    ensurePresetQuickSelect();
+    if (!recommended) ensurePresetQuickSelect();
+    return true;
   }
 
   function ensurePresetQuickSelect() {
@@ -911,16 +1219,24 @@
       wrapper.appendChild(select);
       query.insertAdjacentElement("afterend", wrapper);
       select.addEventListener("change", async () => {
+        if (select.value === "+") {
+          select.value = "";
+          openPresetPanel();
+          return;
+        }
         const preset = presetById(select.value);
         if (!preset) return;
         select.disabled = true;
-        await applyPreset(preset);
-        syncPresetQuickSelect();
+        try {
+          await applyPreset(preset);
+        } finally {
+          select.disabled = false;
+          select.value = "";
+        }
       });
     }
     const wrapper = select.closest(".jcp-preset-quick");
     if (wrapper && query.nextElementSibling !== wrapper) query.insertAdjacentElement("afterend", wrapper);
-    syncPresetQuickSelectMetrics(select, query);
     observePresetQuickSelectMetrics(wrapper, select, query);
     ensureResetAutoQuery(searchBox);
     syncPresetQuickSelect();
@@ -938,10 +1254,11 @@
   }
 
   function observePresetQuickSelectMetrics(wrapper, select, query) {
-    if (!wrapper || wrapper._jcpMetricSync) return;
+    if (!wrapper || wrapper._jcpMetricTarget === query) return;
+    if (wrapper._jcpResizeObserver) wrapper._jcpResizeObserver.disconnect();
+    wrapper._jcpMetricTarget = query;
     const sync = () => syncPresetQuickSelectMetrics(select, query);
-    wrapper._jcpMetricSync = sync;
-    window.addEventListener("resize", sync, { passive: true });
+    sync();
     if (typeof ResizeObserver === "function") {
       wrapper._jcpResizeObserver = new ResizeObserver(sync);
       wrapper._jcpResizeObserver.observe(query);
@@ -970,10 +1287,13 @@
     const select = document.querySelector("#searchBox .jcp-preset-quick-select");
     if (!select) return;
     const presets = state.settings.presets || [];
+    const signature = JSON.stringify(presets);
+    if (select._jcpPresetSignature === signature) return;
+    select._jcpPresetSignature = signature;
     select.innerHTML = "";
     const placeholder = document.createElement("option");
     placeholder.value = "";
-    placeholder.textContent = presets.length ? "筛选条件" : "暂无筛选条件";
+    placeholder.textContent = "筛选条件";
     select.appendChild(placeholder);
     for (let i = 0; i < presets.length; i += 1) {
       const option = document.createElement("option");
@@ -982,8 +1302,8 @@
       option.title = presetSummaryText(presets[i]);
       select.appendChild(option);
     }
+    select.appendChild(new Option("添加……", "+"));
     select.value = "";
-    select.disabled = !presets.length;
   }
 
   function syncSjtuExpandToggle(toggle, expanded) {
@@ -995,6 +1315,7 @@
 
   function preserveOtherExpandedCourses(event) {
     if (!event || !event.target || !event.target.closest) return;
+    if (event.target.closest(".jcp-heading-right, .jcp-summary-card")) return;
     const heading = event.target.closest(".panel-heading.kc_head");
     if (!heading || !heading.closest(".panel.panel-info")) return;
     const clickedPanel = heading.closest(".panel.panel-info");
@@ -1044,7 +1365,8 @@
             <h5>通识学分建议</h5>
             <button type="button" class="jcp-refresh-recommendations">重新检查</button>
           </div>
-          <p class="jcp-muted">同源读取“学生修业情况查询”，仅在内存中比较通识类别的要求与已获学分，不保存学号、成绩或课程记录。</p>
+          <p class="jcp-muted">根据修业情况、个人课表和选课名单估算。学号、成绩和选课明细仅用于本次检查。</p>
+          <p class="jcp-muted">${CREDIT_DISCLAIMER}</p>
           <p class="jcp-muted jcp-recommendation-status">正在检查修业要求…</p>
           <div class="jcp-recommendation-list"></div>
         </section>
@@ -1059,7 +1381,7 @@
     const closeButtons = panel.querySelectorAll(".jcp-preset-close");
     for (let i = 0; i < closeButtons.length; i += 1) closeButtons[i].addEventListener("click", closeSettingsPanel);
     panel.querySelector(".jcp-save-preset").addEventListener("click", () => saveCurrentPreset(panel));
-    panel.querySelector(".jcp-refresh-recommendations").addEventListener("click", () => loadGeneralEducationRecommendations(panel));
+    panel.querySelector(".jcp-refresh-recommendations").addEventListener("click", () => loadGeneralEducationRecommendations(panel, true));
     panel.addEventListener("click", (event) => handlePresetPanelClick(event, panel));
     renderPresetList(panel);
     loadGeneralEducationRecommendations(panel);
@@ -1274,22 +1596,50 @@
   }
 
   async function applyPreset(preset) {
+    if (state.applyingPreset) return;
+    state.applyingPreset = true;
     try {
       const tab = findCourseTypeTab(preset);
-      if (preset.tabLabel && !tab) throw new Error(`找不到课程类型“${preset.tabLabel}”`);
+      if ((preset.tabLabel || preset.tabCode) && !tab) throw new Error("找不到对应的课程栏目");
       const activeTab = currentCourseTypeTab();
       if (tab && tab !== activeTab) {
         clickElement(tab);
-        await waitForCondition(() => currentCourseTypeTab() && normalizeText(currentCourseTypeTab().textContent) === preset.tabLabel, 5000);
+        if (!await waitForCondition(() => {
+          const current = currentCourseTypeTab();
+          return current && current === findCourseTypeTab(preset);
+        }, 8000)) {
+          throw new Error("课程栏目加载超时");
+        }
       }
       const reset = document.querySelector("#searchBox button[name='reset']");
       if (reset) {
         clickElement(reset);
-        await waitForCondition(() => !document.querySelector("#searchBox .selecteds .selected[index]"), 2500);
+        if (!await waitForCondition(() => !document.querySelector("#searchBox .selecteds .selected[index]"), 2500)) {
+          throw new Error("重置筛选条件超时");
+        }
+      }
+      let category;
+      const savedFilters = [];
+      for (const filter of preset.filters) {
+        if (filter.index.startsWith("category:")) category = filter;
+        else savedFilters.push(filter);
+      }
+      let sources = category ? generalEducationCategoryFilters(category.value) : [];
+      if (category && !sources.length) {
+        for (const link of document.querySelectorAll("#searchBox a.down")) {
+          if (!link.getClientRects().length || normalizeText(link.textContent) !== "展开") continue;
+          clickElement(link);
+          break;
+        }
+        await waitForCondition(() => {
+          sources = generalEducationCategoryFilters(category.value);
+          return sources.length;
+        }, 5000);
+        if (!sources.length) throw new Error(`当前课程栏目没有“${category.value}”筛选项`);
       }
       let missing = 0;
-      for (let i = 0; i < preset.filters.length; i += 1) {
-        const source = findFilterSource(preset.filters[i].index, preset.filters[i].group);
+      for (const filter of [...savedFilters, ...sources]) {
+        const source = findFilterSource(filter.index, filter.group);
         const link = source ? source.querySelector("a") : null;
         if (link) clickElement(link);
         else missing += 1;
@@ -1312,13 +1662,20 @@
         search.dispatchEvent(new Event("input", { bubbles: true }));
         search.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      const query = document.querySelector("#searchBox button[name='query']");
-      if (!query) throw new Error("未找到选课页面查询按钮");
+      let query;
+      await waitForCondition(() => {
+        query = document.querySelector("#searchBox button[name='query']:not(:disabled)");
+        return query;
+      }, 8000);
+      if (!query) throw new Error("选课页面查询按钮暂不可用");
       clickElement(query);
       closeSettingsPanel();
-      showNotice(missing ? `已应用“${preset.label}”，${missing} 个已失效条件被跳过` : `已应用筛选条件“${preset.label}”`, missing ? "error" : "");
+      const message = preset.courseSearch ? `已提交“${preset.label}”的查询` : `已应用筛选条件“${preset.label}”`;
+      showNotice(missing ? `${message}，${missing} 个条件未应用` : message, missing ? "error" : "");
     } catch (error) {
       reportError("应用筛选条件失败", error);
+    } finally {
+      state.applyingPreset = false;
     }
   }
 
@@ -1362,7 +1719,7 @@
     });
   }
 
-  async function loadGeneralEducationRecommendations(panel) {
+  async function loadGeneralEducationRecommendations(panel, refreshRequested = false) {
     const status = panel.querySelector(".jcp-recommendation-status");
     const list = panel.querySelector(".jcp-recommendation-list");
     if (!status || !list) return;
@@ -1371,20 +1728,22 @@
     const refresh = panel.querySelector(".jcp-refresh-recommendations");
     if (refresh) refresh.disabled = true;
     try {
-      const gaps = await fetchGeneralEducationGaps();
-      const recommendations = [];
-      for (let i = 0; i < gaps.length; i += 1) {
-        const recommendation = buildGeneralEducationRecommendation(gaps[i], i);
-        if (recommendation) recommendations.push(recommendation);
+      if (!state.progressCheck || (state.progressCheck.finished && (refreshRequested || Date.now() - state.progressCheck.finished > 300000))) {
+        const check = { finished: 0 };
+        state.progressCheck = check;
+        check.result = fetchGeneralEducationGaps().finally(() => { check.finished = Date.now(); });
       }
+      const { gaps, rosterUnavailable } = await state.progressCheck.result;
+      const recommendations = [];
+      for (const gap of gaps) recommendations.push(buildGeneralEducationRecommendation(gap, recommendations.length));
       panel._jcpRecommendations = recommendations;
       if (!gaps.length) {
         status.textContent = "通识核心类别的最低学分要求均已满足。";
         list.innerHTML = '<div class="jcp-preset-empty">暂无需要补足的通识类别</div>';
-      } else if (!recommendations.length) {
-        status.textContent = "检测到未满足类别，但当前选课页没有对应筛选项。";
       } else {
-        status.textContent = `检测到 ${recommendations.length} 个未满足的通识类别，可创建对应筛选条件。`;
+        status.textContent = rosterUnavailable
+          ? "个人课表或选课名单未能完整读取，部分已选课程可能未计入。"
+          : "已核对选课目标学期及其前一学期的已选课程。";
         list.innerHTML = recommendationCardsHtml(recommendations);
       }
     } catch (error) {
@@ -1397,8 +1756,16 @@
     }
   }
 
-  async function fetchGeneralEducationGaps() {
-    const pageResponse = await fetch(ACADEMIC_PROGRESS_PAGE, { credentials: "same-origin" });
+  function progressContext() {
+    if (!state.progressRequest) {
+      state.progressRequest = fetchProgressContext().finally(() => { state.progressRequest = null; });
+    }
+    return state.progressRequest;
+  }
+
+  async function fetchProgressContext() {
+    const signal = AbortSignal.timeout(20000);
+    const pageResponse = await fetch(ACADEMIC_PROGRESS_PAGE, { credentials: "same-origin", signal });
     if (!pageResponse.ok) throw new Error(`修业情况页面请求失败 ${pageResponse.status}`);
     const pageText = await pageResponse.text();
     const page = new DOMParser().parseFromString(pageText, "text/html");
@@ -1413,6 +1780,7 @@
     const response = await fetch(`${ACADEMIC_PROGRESS_API}${encodeURIComponent(studentId)}`, {
       method: "POST",
       credentials: "same-origin",
+      signal,
       headers: {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         "X-Requested-With": "XMLHttpRequest",
@@ -1421,13 +1789,26 @@
     });
     if (!response.ok) throw new Error(`修业要求请求失败 ${response.status}`);
     const data = await response.json();
-    const rows = Array.isArray(data)
-      ? data
-      : Array.isArray(data.items)
-        ? data.items
-        : Array.isArray(data.rows)
-          ? data.rows
-          : [];
+    return { studentId, rows: academicProgressRows(data), queryBody };
+  }
+
+  async function fetchProgressDetail({ studentId, queryBody }, nodeId, signal) {
+    const params = new URLSearchParams({ doType: "query", xh_id: studentId, xfyqjd_id: nodeId });
+    const detail = await fetch("/xjyj/xsxyqk_ckDynamicGridData.html?" + params, {
+      method: "POST",
+      credentials: "same-origin",
+      signal,
+      headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest" },
+      body: queryBody.toString(),
+    });
+    if (!detail.ok) throw new Error("课程明细暂不可用");
+    return academicProgressRows(await detail.json());
+  }
+
+  async function fetchGeneralEducationGaps() {
+    const signal = AbortSignal.timeout(20000);
+    const context = await progressContext();
+    const { studentId, rows } = context;
     const gaps = [];
     let activeSection = "";
     let recognizedCategories = 0;
@@ -1442,13 +1823,433 @@
       const earned = Number(rows[i].hdxf || 0);
       const exempt = Number(rows[i].hmxf || 0);
       if (!Number.isFinite(required) || required <= earned + exempt) continue;
-      gaps.push({ category, required, earned, exempt, missing: Math.max(0, required - earned - exempt) });
+      gaps.push({ category, missing: required - earned - exempt, nodeId: rows[i].level4_id, detail: rows[i].level4 });
     }
     if (!recognizedCategories) throw new Error("未识别到通识核心类别数据");
-    return gaps;
+    const term = courseSelectionTerm();
+    const knownCourses = new Set();
+    const verifiedGaps = [];
+    let rosterUnavailable = false;
+    for (const gap of gaps) {
+      const link = new DOMParser().parseFromString(gap.detail, "text/html").querySelector("a[href^='#']");
+      const nodeId = gap.nodeId || link?.getAttribute("href").slice(1);
+      if (!term || !nodeId || !/^[a-z0-9_-]+$/i.test(nodeId)) continue;
+      try {
+        const courses = await fetchProgressDetail(context, nodeId, signal);
+        Object.assign(gap, inProgressCredits(courses, term));
+        verifiedGaps.push(gap);
+        for (const row of courses) {
+          if (row.kch && String(row.xdzt) !== "3" && !/未修/.test(stripHtmlText(row.bzxx))) {
+            knownCourses.add(normalizeText(row.kch).toUpperCase());
+          }
+        }
+      } catch (_) {
+        // Keep the official credit gap available if a detail request fails.
+      }
+    }
+    if (verifiedGaps.length) {
+      const [year, semester] = term.split("_");
+      const xnm = Number(year.slice(0, 4));
+      const candidates = [];
+      const checked = new Set(knownCourses);
+      try {
+        const previous = await previousTimetable(term);
+        for (const code of previous.codes) {
+          candidates.push({ code, xnm: previous.xnm, xqm: previous.xqm, xh: previous.xh, previous: true });
+        }
+      } catch (_) {
+        rosterUnavailable = true;
+      }
+      for (const course of collectSelectedCourses()) {
+        const code = course.label.match(/^([A-Z0-9._-]+)\s/i)?.[1].toUpperCase();
+        if (code && /(?:已选上|已选中|选课成功)/.test(course.text)) {
+          candidates.push({ code, xnm, xqm: TERM_CODES[semester], xh: studentId, previous: false });
+        }
+      }
+      const requested = new Set();
+      const rosterSignal = AbortSignal.timeout(12000);
+      for (const candidate of candidates) {
+        const { code, xnm, xqm, xh, previous } = candidate;
+        const key = `${xnm}:${xqm}:${code}`;
+        if (checked.has(code) || requested.has(key)) continue;
+        requested.add(key);
+        try {
+          const body = new URLSearchParams({
+            xnm, xqm, kch: code, xh,
+            "queryModel.currentPage": "1", "queryModel.showCount": "5",
+          });
+          const roster = await fetch(COURSE_ROSTER_API, {
+            method: "POST", credentials: "same-origin", signal: rosterSignal,
+            headers: { "X-Requested-With": "XMLHttpRequest" },
+            body,
+          });
+          if (!roster.ok) throw new Error("选课名单暂不可用");
+          const rows = [];
+          for (const row of academicProgressRows(await roster.json())) {
+            if (normalizeText(row.kch).toUpperCase() === code && String(row.xh || "") === xh) rows.push(row);
+          }
+          const assignment = rosterCreditAssignment(rows, verifiedGaps);
+          if (assignment) {
+            checked.add(code);
+            assignment.gap.inProgress += assignment.credits;
+            assignment.gap.rosterCredits = (assignment.gap.rosterCredits || 0) + assignment.credits;
+            if (previous) assignment.gap.previousCredits = (assignment.gap.previousCredits || 0) + assignment.credits;
+          }
+        } catch (_) {
+          rosterUnavailable = true;
+          break;
+        }
+      }
+    }
+    return { gaps, rosterUnavailable };
+  }
+
+  function rosterCreditAssignment(rows, gaps) {
+    if (!rows.length) return null;
+    const category = normalizeText(rows[0].kcgsmc);
+    const credits = Number(rows[0].xf);
+    if (!category || !Number.isFinite(credits) || credits <= 0) return null;
+    if (!rows.every((row) => normalizeText(row.kcgsmc) === category && Number(row.xf) === credits)) return null;
+    for (const gap of gaps) {
+      if (category === gap.category) return { gap, credits };
+    }
+    if (!/[／/]/.test(category)) {
+      const categoryName = category.replace(/\s*[(（].*$/, "").trim();
+      for (const gap of gaps) {
+        if (categoryName === gap.category) return { gap, credits };
+      }
+    }
+    return null;
+  }
+
+  function planGroups(rows) {
+    const groups = new Map();
+    // Merged cells omit the parent on subsequent rows. Only leaf nodes have course grids.
+    const levels = [];
+    for (const row of rows) {
+      let depth = -1;
+      for (let i = 0; i < 3; i += 1) {
+        const key = "level" + (i + 3);
+        const html = String(row[key] || "");
+        const name = stripHtmlText(html).replace(/\s*[（(][\d.\s/]+[）)]\s*$/, "").trim();
+        if (!name) continue;
+        const id = row[key + "_id"] || html.match(/href\s*=\s*["']#([\w-]+)["']/i)?.[1];
+        if (levels[i]?.name !== name || levels[i]?.id !== id) levels.length = i;
+        levels[i] = { name, id };
+        depth = i;
+      }
+      if (depth < 0) continue;
+      const id = levels[depth].id;
+      if (!id || !/^[\w-]+$/.test(id)) continue;
+      const path = [];
+      for (let i = 0; i <= depth; i += 1) {
+        if (levels[i]?.name) path.push(levels[i].name);
+        if (i < depth) groups.delete(levels[i]?.id);
+      }
+      if (/水平考|达标测试|劳动教育实践学分/.test(path[0])) continue;
+      const kind = path.join(" ").match(/必修|限选|选修|任选/)?.[0] || "";
+      const label = path.join(" · ");
+      const required = row.yqzdxf == null || String(row.yqzdxf).trim() === "" ? NaN : Number(row.yqzdxf);
+      const earned = Number(row.hdxf || 0);
+      const exempt = Number(row.hmxf || 0);
+      groups.set(id, { id, label, kind, required, earned, exempt, members: new Map() });
+    }
+    return [...groups.values()].sort((a, b) => Number(b.label.startsWith("专业")) - Number(a.label.startsWith("专业")));
+  }
+
+  function planName(value) {
+    return normalizeText(value).normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+  }
+
+  function indexPlanRows(plan, group, rows) {
+    for (const row of rows) {
+      const code = stripHtmlText(row.kch).toUpperCase();
+      if (!code) continue;
+      const name = planName(stripHtmlText(row.kcmc));
+      if (!plan.byCode.has(code)) plan.byCode.set(code, new Map());
+      const tags = plan.byCode.get(code);
+      const note = stripHtmlText(row.bzxx);
+      const status = note.match(/未修|在修|已修|免修/)?.[0] || (String(row.xdzt) === "1" || note === "1" ? "在修" : "");
+      const text = group.label + (status ? "（" + status + "）" : "");
+      const semester = normalizeText(row.jyxdxqmc).match(/^(?:第)?([123])(?:学期)?$/)?.[1];
+      const year = normalizeText(row.jyxdxnmc);
+      const term = semester && /^\d{4}-\d{4}$/.test(year) ? year + "_" + semester : "";
+      const member = group.members.get(code) || { credits: 0, terms: new Set() };
+      if (Number(row.xf) > 0) member.credits = Number(row.xf);
+      if (status === "在修" && !term) member.undated = true;
+      if (status === "在修" && term) member.terms.add(term);
+      if (status === "已修" || status === "免修" || /^(?:成绩)?通过$/.test(note)) member.completed = true;
+      group.members.set(code, member);
+      tags.set(group.id, { group, kind: group.kind, label: group.label, text });
+      if (!name) continue;
+      if (!plan.byName.has(name)) plan.byName.set(name, code);
+      else if (plan.byName.get(name) !== code) plan.byName.set(name, null);
+    }
+  }
+
+  function planAbbreviation(label, kind) {
+    if (/交叉|跨学科|跨专业/.test(label)) return "交叉";
+    if (kind) return kind[0];
+    const leaf = label.split(" · ").pop().replace(/(?:课程|模块|类)+$/, "");
+    const subject = leaf.match(/^(?:大学|高等|基础)?(英语|数学|物理|化学|生物|语文)(?:学|实验)?$/);
+    if (subject) return subject[1];
+    for (const keyword of ["创新", "实践", "实验", "实习", "个性化", "通识", "核心", "方向", "基础"]) {
+      if (label.includes(keyword)) return keyword === "个性化" ? "个性" : keyword;
+    }
+    return leaf.slice(0, 2) || "课";
+  }
+
+  function previousPlanTerm(term) {
+    if (!term) return "";
+    const [year, semester] = term.split("_");
+    const start = Number(year.slice(0, 4));
+    return semester === "1" ? (start - 1) + "-" + start + "_2" : year + "_" + (semester === "2" ? "1" : "2");
+  }
+
+  async function previousTimetable(term) {
+    const previous = previousPlanTerm(term);
+    const [year, semester] = previous.split("_");
+    const xnm = year.slice(0, 4);
+    const xqm = TERM_CODES[semester];
+    const timetable = await fetch(PERSONAL_TIMETABLE_API, {
+      method: "POST", credentials: "same-origin", signal: AbortSignal.timeout(6000),
+      headers: { "X-Requested-With": "XMLHttpRequest" },
+      body: new URLSearchParams({ xnm, xqm, kzlx: "ck" }),
+    });
+    if (!timetable.ok) throw new Error("个人课表暂不可用");
+    const { kbList, xsxx } = await timetable.json();
+    if (!Array.isArray(kbList) || String(xsxx?.XNM) !== xnm || String(xsxx?.XQM) !== xqm || !xsxx?.XH) {
+      throw new Error("无法确认个人课表学期");
+    }
+    const codes = new Set();
+    for (const row of kbList) {
+      const code = normalizeText(row.kch).toUpperCase();
+      if (code && String(row.sxbj) === "1") codes.add(code);
+    }
+    return { codes, xh: String(xsxx.XH), xnm, xqm };
+  }
+
+  function selectedPlanCourses() {
+    const selected = new Map();
+    const groups = new Set(document.querySelectorAll(".outer_xkxx_list"));
+    for (const list of document.querySelectorAll("ul[id^='right_ul_']")) {
+      if (!list.closest(".outer_xkxx_list")) groups.add(list.closest(".panel") || list.parentElement);
+    }
+    let count = 0;
+    for (const group of groups) {
+      const heading = normalizeText(group.querySelector("h1,h2,h3,h4,h5,h6,.panel-title")?.textContent);
+      const code = heading.match(/^[（(]([\w.-]+)[）)]/)?.[1].toUpperCase();
+      const items = group.querySelectorAll("li.list-group-item, ul[id^='right_ul_'] li");
+      count += items.length;
+      if (!code || !items.length) continue;
+      const credits = Number(heading.match(/([\d.]+)\s*学分/)?.[1]);
+      const pending = /待筛选|待审核|预选中/.test(group.textContent);
+      selected.set(code, { credits, pending });
+    }
+    const counter = document.querySelector("#outer_xkxx") || document.querySelector(".right_div");
+    const total = counter?.textContent.match(/已选\s*(\d+)(?![.\d])/);
+    const complete = selected.size === groups.size && (total ? Number(total[1]) === count : count > 0);
+    return { selected, complete };
+  }
+
+  function planCredits(group, plan, enrollment) {
+    const { required, earned, exempt } = group;
+    const gap = Math.max(0, required - earned - exempt);
+    if (!Number.isFinite(gap)) return null;
+    const official = "要求 " + formatCredits(required) + " · 已获 " + formatCredits(earned) + " · 豁免 " + formatCredits(exempt);
+    if (!required) return { label: "无最低要求", detail: official + "\n是否计入其他模块以修业认定为准" };
+    if (!gap) return { label: "学分缺口 0", detail: official };
+    const previous = previousPlanTerm(plan.term);
+    let prior = 0;
+    let current = 0;
+    let pending = 0;
+    let uncertain = !plan.term || !plan.previous || !enrollment.complete || plan.failed;
+    for (const [code, member] of group.members) {
+      if (member.completed) continue;
+      const choice = enrollment.selected.get(code);
+      const studying = previous && (member.terms.has(previous) || plan.previous?.has(code));
+      const chosen = choice || (!enrollment.complete && plan.term && member.terms.has(plan.term));
+      if (!studying && !chosen) {
+        if (member.undated) uncertain = true;
+        continue;
+      }
+      const credits = member.credits || choice?.credits;
+      if (!credits || plan.byCode.get(code)?.size !== 1) {
+        uncertain = true;
+        continue;
+      }
+      if (studying) prior += credits;
+      else {
+        current += credits;
+        if (choice?.pending) pending += credits;
+      }
+    }
+    const left = Math.max(0, gap - prior - current);
+    const projected = left ? "预计差 " + formatCredits(left) + " 学分" : "预计缺口 0";
+    const label = uncertain || (!prior && !current)
+      ? "尚差 " + formatCredits(gap) + " 学分" + (uncertain ? "（教务）" : "")
+      : projected + (pending ? "*" : "");
+    const detail = [official + " · 教务尚差 " + formatCredits(gap) + " 学分",
+      "前一学期在修 " + formatCredits(prior) + " · 目标学期已选 " + formatCredits(current)
+        + (pending ? "（含待筛选 " + formatCredits(pending) + "）" : ""),
+      uncertain ? "记录不完整或归属不唯一，仅展示教务缺口" : "假设上述课程均选上并通过，" + projected];
+    return { label, detail: detail.join("\n") };
+  }
+
+  function planMark(plan, code, name) {
+    if (!code && (plan.loading || plan.failed)) return null;
+    const key = code ? normalizeText(code).toUpperCase() : plan.byName.get(planName(name));
+    const entries = plan.byCode.get(key);
+    if (!entries) return null;
+    const notes = [];
+    const kinds = new Set();
+    for (const item of entries.values()) {
+      notes.push(item.text + (item.group.balance ? "\n" + item.group.balance.detail : ""));
+      kinds.add(item.kind);
+    }
+    const first = entries.values().next().value;
+    const kind = kinds.size === 1 ? first.kind : "";
+    const label = entries.size > 1 ? "多种属性 · " + entries.size + " 项"
+      : first.label.replace(/^.+交叉模块$/, "交叉模块");
+    const short = entries.size > 1 ? "多" : planAbbreviation(first.label, kind);
+    const balance = entries.size === 1 ? first.group.balance?.label : "";
+    return { label, short, kind, balance, title: "培养方案 · " + key + "\n" + notes.join("\n") + "\n" + CREDIT_DISCLAIMER };
+  }
+
+  function setPlanMark(target, mark, compact) {
+    let tag = target.querySelector(":scope > .jcp-plan-label");
+    if (!mark) {
+      tag?.remove();
+      return;
+    }
+    if (tag?.title === mark.title) return;
+    if (!tag) {
+      tag = document.createElement("span");
+      tag.className = "jcp-plan-label";
+      tag.setAttribute("role", "img");
+      if (compact) target.prepend(tag);
+      else target.appendChild(tag);
+    }
+    // Generated text keeps the native link text intact for the school's click handler.
+    tag.dataset.label = compact ? mark.short : mark.label;
+    tag.dataset.kind = mark.kind;
+    tag.dataset.balance = compact ? "" : mark.balance || "";
+    tag.title = mark.title;
+    tag.setAttribute("aria-label", mark.title);
+  }
+
+  function planLabelsEnabled() {
+    if (!state.settings.planLabels) return false;
+    if (isRecommendedTimetable()) return true;
+    const tab = currentCourseTypeTab();
+    return courseTypeCode(tab) === "01" || normalizeText(tab?.textContent) === "主修课程";
+  }
+
+  function syncPlanLabels(courses) {
+    const info = document.querySelector(".jcp-plan-info");
+    const links = isRecommendedTimetable() ? document.querySelectorAll("#tjkbtable td a") : [];
+    if (!planLabelsEnabled() || (!links.length && !courses.length)) {
+      removeNodes(document.querySelectorAll(".jcp-plan-label"));
+      for (const link of links) delete link.dataset.jcpChoice;
+      if (info?.textContent) info.textContent = "";
+      return;
+    }
+    if (!state.plan) {
+      state.plan = { byCode: new Map(), byName: new Map(), term: courseSelectionTerm(), loading: true, failed: false };
+      void loadPlanLabels(state.plan);
+    }
+    const plan = state.plan;
+    const enrollment = selectedPlanCourses();
+    if (!plan.loading) {
+      for (const group of plan.groups || []) group.balance = planCredits(group, plan, enrollment);
+    }
+    let pending = false;
+    for (const choice of enrollment.selected.values()) if (choice.pending) pending = true;
+    const legend = links.length ? "绿色 ✓ 已选 · 灰蓝未选" : "";
+    const status = plan.loading ? "读取培养方案…" : plan.failed ? "培养方案未完整加载，可重新扫描"
+      : (legend ? legend + " · " : "") + (pending ? "* 含待筛选 · " : "") + CREDIT_DISCLAIMER;
+    if (info) {
+      const message = plan.failed && !plan.loading ? status + " · " + CREDIT_DISCLAIMER : status;
+      if (info.textContent !== message) info.textContent = message;
+    }
+    for (const course of courses) {
+      setPlanMark(course.kcmc, planMark(plan, course.code, course.courseName), false);
+    }
+    for (const link of links) {
+      const text = normalizeText(link.textContent).normalize("NFKC");
+      const name = text.replace(/\(\s*第?\s*\d[^()]*周.*$/, "").trim();
+      const code = link.getAttribute("kch") || link.dataset.kch;
+      const key = code ? normalizeText(code).toUpperCase() : !plan.loading && !plan.failed && plan.byName.get(planName(name));
+      const choice = key && enrollment.selected.get(key);
+      const status = choice ? "已选" : key && enrollment.complete ? "未选" : "";
+      if (status) link.dataset.jcpChoice = status;
+      else delete link.dataset.jcpChoice;
+      const mark = planMark(plan, code, name);
+      if (mark && status) mark.title += "\n" + status + (choice?.pending ? "（待筛选）" : "");
+      setPlanMark(link, mark, true);
+    }
+  }
+
+  async function loadPlanLabels(plan) {
+    try {
+      const context = await progressContext();
+      const groups = planGroups(context.rows);
+      plan.groups = groups;
+      const previous = plan.term && previousTimetable(plan.term).then(result => {
+        plan.previous = result.codes;
+      }).catch(() => { plan.previous = null; });
+      const signal = AbortSignal.timeout(30000);
+      let next = 0;
+      const worker = async () => {
+        while (next < groups.length && state.plan === plan && !signal.aborted) {
+          const group = groups[next++];
+          try {
+            const rows = await fetchProgressDetail(context, group.id, signal);
+            indexPlanRows(plan, group, rows);
+          } catch (_) {
+            plan.failed = true;
+          }
+        }
+      };
+      await Promise.all([worker(), worker(), previous]);
+      if (next < groups.length || !plan.byCode.size) plan.failed = true;
+    } catch (_) {
+      plan.failed = true;
+    } finally {
+      plan.loading = false;
+      if (state.plan === plan) scheduleScan();
+    }
+  }
+
+  function academicProgressRows(data) {
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.items)) return data.items;
+    return Array.isArray(data?.rows) ? data.rows : [];
+  }
+
+  function inProgressCredits(rows, term) {
+    const courses = new Map();
+    for (const row of rows) {
+      if (!row.kch || (String(row.xdzt) !== "1" && !["1", "在修"].includes(stripHtmlText(row.bzxx)))) continue;
+      const semester = normalizeText(row.jyxdxqmc).match(/^(?:第)?([123])(?:学期)?$/)?.[1];
+      const year = normalizeText(row.jyxdxnmc);
+      const credits = Number(row.xf);
+      if (!semester || !/^\d{4}-\d{4}$/.test(year) || !Number.isFinite(credits) || credits <= 0) continue;
+      const courseTerm = `${year}_${semester}`;
+      const existing = courses.get(row.kch);
+      if (!existing || courseTerm < existing.term) courses.set(row.kch, { term: courseTerm, credits });
+    }
+    let inProgress = 0;
+    let later = 0;
+    for (const course of courses.values()) {
+      if (course.term <= term) inProgress += course.credits;
+      else later += course.credits;
+    }
+    return { inProgress, later };
   }
 
   function stripHtmlText(value) {
+    if (!String(value || "").includes("<")) return normalizeText(value);
     const container = document.createElement("div");
     container.innerHTML = String(value || "");
     return normalizeText(container.textContent || "");
@@ -1460,15 +2261,7 @@
     if (campus) filters.push(campus);
     const nature = findFilterDescriptors("kcxzdm_list", (text) => text === "通识核心课程");
     if (nature.length) filters.push(nature[0]);
-    let categories = findFilterDescriptors("kcgs_list", (text) => text === gap.category);
-    if (!categories.length && gap.category === "艺术修养") {
-      categories = findFilterDescriptors("kcgs_list", (text) => text.indexOf("/艺术修养") >= 0);
-    }
-    if (!categories.length && gap.category === "自然科学") {
-      categories = findFilterDescriptors("kcgs_list", (text) => text.indexOf("/自然科学") >= 0);
-    }
-    if (!categories.length) return null;
-    for (let i = 0; i < categories.length; i += 1) filters.push(categories[i]);
+    filters.push({ index: `category:${gap.category}`, group: "kcgs_list", value: gap.category, label: gap.category });
     const balance = findFilterDescriptors("yl_list", (text) => text === "有");
     if (balance.length) filters.push(balance[0]);
     const campusName = campus && campus.label.indexOf(":") >= 0 ? campus.label.slice(campus.label.indexOf(":") + 1) : "";
@@ -1482,6 +2275,16 @@
       inputs: [],
       gap,
     };
+  }
+
+  function generalEducationCategoryFilters(category) {
+    const exact = findFilterDescriptors("kcgs_list", (text) => text === category);
+    return exact.length ? exact : findFilterDescriptors("kcgs_list", (text) => {
+      for (const label of text.split(/[／/]/)) {
+        if (label.replace(/\s*[(（].*$/, "").trim() === category) return true;
+      }
+      return false;
+    });
   }
 
   function defaultCampusFilter() {
@@ -1512,14 +2315,19 @@
     for (let i = 0; i < recommendations.length; i += 1) {
       const gap = recommendations[i].gap;
       const created = hasEquivalentPreset(recommendations[i]);
+      const covered = gap.inProgress >= gap.missing;
+      const creditText = gap.inProgress === undefined
+        ? "在修学分暂未核实"
+        : `在修 ${formatCredits(gap.inProgress)} · 预计还差 ${formatCredits(Math.max(0, gap.missing - gap.inProgress))} 学分${gap.rosterCredits ? ` · 名单补计 ${formatCredits(gap.rosterCredits)} 学分` : ""}${gap.previousCredits ? `（前一学期 ${formatCredits(gap.previousCredits)}）` : ""}${gap.later ? ` · 后续学期 ${formatCredits(gap.later)} 学分` : ""}`;
       html.push(`
         <div class="jcp-recommendation-card">
           <div class="jcp-preset-main">
-            <strong>${escapeHtml(gap.category)}<span class="jcp-credit-gap">还差 ${escapeHtml(formatCredits(gap.missing))} 学分</span></strong>
+            <strong>${escapeHtml(gap.category)}<span class="jcp-credit-gap">已获学分还差 ${escapeHtml(formatCredits(gap.missing))}</span></strong>
+            <div class="jcp-preset-summary">${escapeHtml(creditText)}</div>
             <div class="jcp-preset-summary">${escapeHtml(presetSummaryText(recommendations[i]))}</div>
           </div>
           <div class="jcp-preset-actions">
-            <button type="button" class="jcp-primary jcp-create-recommendation" data-recommendation-index="${i}" ${created ? "disabled" : ""}>${created ? "已创建" : "创建条件"}</button>
+            <button type="button" class="jcp-primary jcp-create-recommendation" data-recommendation-index="${i}" ${created ? "disabled" : ""}>${created ? "已创建" : covered ? "创建备选条件" : "创建条件"}</button>
           </div>
         </div>`);
     }
@@ -1533,7 +2341,7 @@
 
   function setStatus(text) {
     const node = document.querySelector(".jcp-toolbar .jcp-status");
-    if (node) node.textContent = text;
+    if (node && node.textContent !== text) node.textContent = text;
   }
 
   function reportError(message, detail, options = {}) {
@@ -1556,6 +2364,7 @@
 
   function friendlyErrorText(detail) {
     const text = normalizeText(detail && detail.message ? detail.message : detail);
+    if (detail?.code === "CAMPUS_CHAT") return text;
     if (/401|403|unauthorized|forbidden/i.test(text)) return "认证失败，请检查 API Key";
     if (/429|rate.?limit/i.test(text)) return "请求过于频繁，请稍后再试";
     if (/timeout|超时/i.test(text)) return "请求超时，请稍后重试";
@@ -1593,6 +2402,13 @@
               </span>
               <input type="checkbox" class="jcp-auto-load-more" ${state.settings.autoLoadMore ? "checked" : ""}>
             </label>
+            <label class="jcp-setting-option">
+              <span class="jcp-setting-copy">
+                <strong>标注培养方案属性</strong>
+                <small>显示模块、预计学分缺口和推荐课表选课状态。自动读取修业情况和前一学期课表，仅在当前页面使用。</small>
+              </span>
+              <input type="checkbox" class="jcp-plan-enabled" ${state.settings.planLabels ? "checked" : ""}>
+            </label>
           </div>
         </section>
         <section class="jcp-section">
@@ -1604,7 +2420,7 @@
             <label>总结使用的评价数
               <input type="number" class="jcp-review-limit" min="3" max="20" step="1" value="${state.settings.summaryReviewLimit}">
             </label>
-            <p class="jcp-muted jcp-field-help">评价只会在你点击“选课社区”或“总结评价”时请求；总结最多使用这里设置的最新评价数。</p>
+            <p class="jcp-muted jcp-field-help">找课和查看评分会读取社区数据。只有点击「总结评价」才会调用 AI，最多发送上述条数的评价。</p>
           </div>
         </section>
         <section class="jcp-section">
@@ -1612,7 +2428,7 @@
             <h5>LLM 来源</h5>
             <button type="button" class="jcp-add-provider">添加来源</button>
           </div>
-          <p class="jcp-muted">选择一个来源生成评价总结。DeepSeek 为内置来源；其他来源需兼容 OpenAI Chat Completions API。</p>
+          <p class="jcp-muted">可选择内置 DeepSeek、交大对话，或添加兼容 OpenAI Chat Completions API 的来源。</p>
           <div class="jcp-provider-list">${providerCardsHtml(state.settings.providers, state.settings.activeProviderId)}</div>
         </section>
         <section class="jcp-section">
@@ -1634,13 +2450,13 @@
         <section class="jcp-section">
           <div class="jcp-section-title"><h5>本地数据</h5></div>
           <div class="jcp-cache-row">
-            <p class="jcp-muted">清除已缓存的课程匹配、评价和 AI 总结；不会删除筛选条件或本页设置。</p>
+            <p class="jcp-muted">清除课程匹配、排课、评分、评价和 AI 总结的缓存。筛选条件和设置会保留。</p>
             <button type="button" class="jcp-clear-cache">清除缓存</button>
           </div>
         </section>
       </div>
       <div class="jcp-panel-footer">
-        <span class="jcp-muted">设置保存在当前用户脚本管理器中</span>
+        <button type="button" class="jcp-preview-update" title="调试预览，不改变更新提示记录">预览更新指引</button>
         <div class="jcp-actions">
           <button type="button" class="jcp-cancel">取消</button>
           <button type="button" class="jcp-primary jcp-save">保存</button>
@@ -1650,6 +2466,7 @@
     document.body.appendChild(mask);
     document.body.appendChild(panel);
     mask.addEventListener("click", closeSettingsPanel);
+    panel.querySelector(".jcp-preview-update").addEventListener("click", () => showUpdateGuide(true));
     const cancelButtons = panel.querySelectorAll(".jcp-cancel");
     for (let i = 0; i < cancelButtons.length; i += 1) cancelButtons[i].addEventListener("click", closeSettingsPanel);
     panel.querySelector(".jcp-add-provider").addEventListener("click", () => addProviderCard(panel));
@@ -1688,9 +2505,13 @@
     panel.querySelector(".jcp-clear-cache").addEventListener("click", () => {
       state.jcourseCache = {};
       state.llmCache = {};
-      saveJson(JCACHE_KEY, state.jcourseCache);
+      state.finderRatings = null;
+      flushCommunityCache();
       saveJson(LCACHE_KEY, state.llmCache);
-      removeNodes(document.querySelectorAll(".jcp-result"));
+      removeNodes(document.querySelectorAll(".jcp-result, .jcp-heading-summary-line"));
+      for (const button of document.querySelectorAll(".jcp-review-actions .jcp-primary")) {
+        if (!button.disabled) button.textContent = "总结评价";
+      }
       showNotice("缓存已清除");
     });
     panel.querySelector(".jcp-save").addEventListener("click", () => {
@@ -1701,12 +2522,19 @@
       }
       state.settings.providers = parsed.providers;
       state.settings.activeProviderId = parsed.activeProviderId;
-      state.settings.jcourseApiKey = panel.querySelector(".jcp-key-jcourse").value.trim();
+      const jcourseKey = panel.querySelector(".jcp-key-jcourse").value.trim();
+      if (state.settings.jcourseApiKey !== jcourseKey) {
+        state.finderRatings = null;
+        state.communityRetryAt = 0;
+      }
+      state.settings.jcourseApiKey = jcourseKey;
       state.settings.summaryReviewLimit = normalizeReviewLimit(panel.querySelector(".jcp-review-limit").value);
       state.settings.dimensions = parseDimensionSettingsTable(panel);
       if (!state.settings.dimensions.length) state.settings.dimensions = cloneDefaultDimensions();
       state.settings.hideConflicts = panel.querySelector(".jcp-hide-conflicts").checked;
       state.settings.autoLoadMore = panel.querySelector(".jcp-auto-load-more").checked;
+      state.settings.planLabels = panel.querySelector(".jcp-plan-enabled").checked;
+      if (!state.settings.planLabels) state.plan = null;
       saveSettings();
       closeSettingsPanel();
       ensureAutoLoadMore();
@@ -1727,6 +2555,7 @@
   }
 
   function providerCardHtml(provider, active) {
+    const campusChat = provider.id === CAMPUS_CHAT_PROVIDER.id;
     return `
       <div class="jcp-provider-card${active ? " jcp-active-provider" : ""}" data-provider-id="${escapeAttr(provider.id)}" data-built-in="${provider.builtIn ? "true" : "false"}">
         <div class="jcp-provider-head">
@@ -1736,9 +2565,11 @@
         </div>
         <div class="jcp-provider-grid">
           <label>名称<input type="text" class="jcp-provider-label" value="${escapeAttr(provider.label)}" ${provider.builtIn ? "readonly" : ""}></label>
-          <label>API Key<input type="password" class="jcp-provider-key" value="${escapeAttr(provider.key)}" placeholder="sk-..."></label>
+          ${campusChat
+            ? `<p class="jcp-muted">使用浏览器登录态。<a href="${CAMPUS_CHAT_ORIGIN}/oauth/jaccount/login" target="_blank" rel="noopener noreferrer">通过 jAccount 登录 ↗</a></p>`
+            : `<label>API Key<input type="password" class="jcp-provider-key" value="${escapeAttr(provider.key)}" placeholder="sk-..."></label>`}
           <label class="jcp-provider-endpoint">Chat Completions 地址<input type="text" class="jcp-provider-endpoint-input" value="${escapeAttr(provider.endpoint)}" ${provider.builtIn ? "readonly" : ""} placeholder="https://example.com/v1/chat/completions"></label>
-          <label class="jcp-provider-model-field">模型<input type="text" class="jcp-provider-model" value="${escapeAttr(provider.model)}" placeholder="model-id"></label>
+          <label class="jcp-provider-model-field">模型<input type="text" class="jcp-provider-model" value="${escapeAttr(provider.model)}" placeholder="${campusChat ? "自动选择可用模型" : "model-id"}"></label>
         </div>
       </div>`;
   }
@@ -1774,19 +2605,20 @@
     for (let i = 0; i < cards.length; i += 1) {
       const card = cards[i];
       const builtIn = card.dataset.builtIn === "true";
+      const campusChat = builtIn && card.dataset.providerId === CAMPUS_CHAT_PROVIDER.id;
       const label = normalizeText(card.querySelector(".jcp-provider-label").value);
       const endpoint = normalizeText(card.querySelector(".jcp-provider-endpoint-input").value);
       const model = normalizeText(card.querySelector(".jcp-provider-model").value);
       if (!label) return { error: "LLM 来源名称不能为空" };
       if (!isAllowedEndpoint(endpoint)) return { error: `${label} 的 Chat Completions 地址无效` };
-      if (!model) return { error: `${label} 的模型不能为空` };
-      let id = builtIn ? "deepseek" : normalizeProviderId(card.dataset.providerId || label);
+      if (!model && !campusChat) return { error: `${label} 的模型不能为空` };
+      let id = normalizeProviderId(card.dataset.providerId || label);
       if (!id || providerIdExists(providers, id)) id = `custom-${Date.now()}-${i}`;
       const provider = {
         id,
         label,
-        endpoint,
-        key: card.querySelector(".jcp-provider-key").value.trim(),
+        endpoint: campusChat ? CAMPUS_CHAT_PROVIDER.endpoint : endpoint,
+        key: campusChat ? "" : card.querySelector(".jcp-provider-key").value.trim(),
         model,
         builtIn,
       };
@@ -1807,22 +2639,21 @@
   }
 
   function mutationHasRelevantNode(mutation) {
-    if (!mutation) return false;
+    const scope = "#contentBox, .outer_xkxx_list, #outer_xkxx, #tjkbtable, #courseGrid, .tjxk_list, #searchBox, #more, .right_div, #myCourseTableZzxk";
+    const target = mutation.target;
+    if (mutation.type === "attributes") return Boolean(target.matches("[id^='tab_kklx_'], #nav_tab li"));
+    const owned = ".jcp-plan-label, .jcp-toolbar, .jcp-panel, .jcp-preset-quick, .jcp-heading-right, .jcp-heading-rating, .jcp-badge, .jcp-finder-trigger, .jcp-summary-card, .jcp-row-summary-detail, .jcp-row-summary-wrap";
+    if (target.nodeType === Node.ELEMENT_NODE && target.closest(owned)) return false;
     const added = toArray(mutation.addedNodes);
     const removed = toArray(mutation.removedNodes);
-    for (let i = 0; i < added.length; i += 1) {
-      if (isRelevantMutationNode(added[i])) return true;
-    }
-    for (let i = 0; i < removed.length; i += 1) {
-      if (isRelevantMutationNode(removed[i])) return true;
+    for (const node of added.concat(removed)) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node.matches(owned)) continue;
+        if (node.matches(scope) || node.querySelector(scope)) return true;
+      }
+      if (target.closest && target.closest(scope)) return true;
     }
     return false;
-  }
-
-  function isRelevantMutationNode(node) {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
-    if (!node.classList) return true;
-    return !node.classList.contains("jcp-badge") && !node.classList.contains("jcp-info");
   }
 
   function observeDom() {
@@ -1835,6 +2666,8 @@
       if (relevant) scheduleScan();
     });
     state.observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+    const tabs = document.querySelector("#nav_tab");
+    if (tabs) state.observer.observe(tabs, { childList: true, subtree: true, attributeFilter: ["class", "aria-selected"] });
   }
 
   function findLoadMoreControl() {
@@ -1860,7 +2693,7 @@
   function isNearViewport(control) {
     if (!isLoadMoreControlReady(control)) return false;
     const rect = control.getBoundingClientRect();
-    return rect.top <= window.innerHeight + 120 && rect.bottom >= -120;
+    return rect.top <= window.innerHeight && rect.bottom >= 0;
   }
 
   function observeLoadMoreControl(control) {
@@ -1891,10 +2724,11 @@
           break;
         }
       }
-    }, { root: null, rootMargin: "0px 0px 120px 0px", threshold: 0 });
+    }, { root: null, threshold: 0 });
   }
 
   function ensureAutoLoadMore() {
+    if (isRecommendedTimetable()) return;
     if (!state.settings.autoLoadMore) {
       if (state.loadMoreObserver) state.loadMoreObserver.disconnect();
       state.loadMoreControl = null;
@@ -1913,13 +2747,10 @@
     if (!state.settings.autoLoadMore || state.loadMorePending || control !== state.loadMoreControl || !isLoadMoreControlReady(control)) return;
     state.loadMorePending = true;
     if (state.loadMoreObserver) state.loadMoreObserver.unobserve(control);
-    const beforeCount = collectCandidatePanels().length;
+    const beforeCount = candidatePanelNodes().length;
     control.click();
     const loaded = await waitForCondition(() => {
-      const nextControl = findLoadMoreControl();
-      return collectCandidatePanels().length > beforeCount
-        || !document.documentElement.contains(control)
-        || (nextControl && nextControl !== control);
+      return candidatePanelNodes().length > beforeCount || !control.isConnected;
     }, LOAD_MORE_WAIT_TIMEOUT_MS);
     state.loadMorePending = false;
     if (!loaded) {
@@ -1930,7 +2761,7 @@
     scheduleScan();
     window.requestAnimationFrame(() => {
       ensureAutoLoadMore();
-      if (state.loadMoreControl === control) observeLoadMoreControl(control);
+      observeLoadMoreControl(state.loadMoreControl);
     });
   }
 
@@ -1940,11 +2771,20 @@
   }
 
   function scanNow() {
-    ensureToolbar();
-    ensureAutoLoadMore();
-    state.selectedCourses = collectSelectedCourses();
-    state.selectedSlots = collectSelectedSlotsFromCourses(state.selectedCourses);
+    if (!ensureToolbar()) return;
+    if (!state.updateChecked && document.querySelector("#searchBox, #contentBox, #courseGrid, #tjkbtable, .tjxk_list") && !document.querySelector(".jcp-panel")) {
+      state.updateChecked = true;
+      showUpdateGuide();
+    }
+    const recommended = isRecommendedTimetable();
+    if (!recommended) {
+      ensureAutoLoadMore();
+      ensureTimetableFinder();
+      state.selectedCourses = collectSelectedCourses();
+      state.selectedSlots = collectSelectedSlotsFromCourses(state.selectedCourses);
+    }
     const courses = collectCandidatePanels();
+    syncPlanLabels(courses);
     let rowCount = 0;
     let conflictRows = 0;
     let pendingRows = 0;
@@ -1952,15 +2792,17 @@
     for (let i = 0; i < courses.length; i += 1) {
       const course = courses[i];
       rowCount += course.rows.length;
+      ensureSummaryButton(course);
+      if (recommended) continue;
       const result = applyConflictState(course);
       conflictRows += result.conflicts;
       pendingRows += result.pending;
       selectedRows += result.selected;
-      ensureSummaryButton(course);
     }
 
     if (!courses.length) {
-      setStatus("等待课程列表");
+      if (recommended) setStatus("点击课表中的课程查看教学班");
+      else setStatus("等待课程列表");
       if (!state.zeroDomReported) {
         state.zeroDomReported = true;
         console.debug("[交大选课助手+] 暂未找到候选课程列表", location.pathname);
@@ -1968,19 +2810,23 @@
       return;
     }
     state.zeroDomReported = false;
-    setStatus(`已选时间 ${state.selectedSlots.length} 段，候选 ${courses.length} 门/${rowCount} 班，已选 ${selectedRows} 班，冲突 ${conflictRows} 班，待确认 ${pendingRows} 班`);
+    setStatus(recommended ? `${courses.length} 门课程 · ${rowCount} 个教学班`
+      : `已选时间 ${state.selectedSlots.length} 段，候选 ${courses.length} 门/${rowCount} 班，已选 ${selectedRows} 班，冲突 ${conflictRows} 班，待确认 ${pendingRows} 班`);
+  }
+
+  function candidatePanelNodes() {
+    if (isRecommendedTimetable()) return document.querySelectorAll("#courseGrid .panel.panel-info");
+    const scoped = document.querySelectorAll("#contentBox .panel.panel-info, .tjxk_list .panel.panel-info");
+    if (scoped.length) return scoped;
+    const panels = [];
+    for (const panel of document.querySelectorAll(".panel.panel-info")) {
+      if (panel.querySelector(".kcmc")) panels.push(panel);
+    }
+    return panels;
   }
 
   function collectCandidatePanels() {
-    const scoped = toArray(document.querySelectorAll("#contentBox .panel.panel-info, .tjxk_list .panel.panel-info"));
-    const allPanels = toArray(document.querySelectorAll(".panel.panel-info"));
-    const fallback = [];
-    for (let i = 0; i < allPanels.length; i += 1) {
-      if (allPanels[i] && typeof allPanels[i].querySelector === "function" && allPanels[i].querySelector(".kcmc")) {
-        fallback.push(allPanels[i]);
-      }
-    }
-    const panels = uniqueNodes(scoped.concat(fallback));
+    const panels = candidatePanelNodes();
     const courses = [];
     for (let i = 0; i < panels.length; i += 1) {
       const course = parseCoursePanel(panels[i]);
@@ -1993,21 +2839,30 @@
     if (!panel || typeof panel.querySelector !== "function") return null;
     const heading = panel.querySelector(".panel-heading.kc_head") || panel.querySelector(".panel-heading");
     const nameNode = panel.querySelector(".kcmc a");
-    const kcmc = panel.querySelector(".kcmc");
+    const kcmc = panel.querySelector(".kcmc") || (isRecommendedTimetable() ? heading?.querySelector(".panel-title") : null);
     const headingText = normalizeText(kcmc ? kcmc.textContent : heading ? heading.textContent : "");
-    const codeMatch = headingText.match(/\(([A-Za-z0-9._-]+)\)/);
+    const codeMatch = headingText.match(/[（(]([A-Za-z0-9._-]+)[）)]/);
     const code = codeMatch ? codeMatch[1] : "";
     const courseName = nameNode ? normalizeText(nameNode.textContent) : headingText.replace(/^\([^)]+\)/, "").replace(/\s+-\s+.*$/, "").trim();
-    const rowNodes = toArray(panel.querySelectorAll("tr.body_tr"));
+    const recommended = isRecommendedTimetable();
+    const rowNodes = toArray(panel.querySelectorAll(recommended ? "tbody tr" : "tr.body_tr"));
     const rows = [];
     for (let j = 0; j < rowNodes.length; j += 1) {
       const row = rowNodes[j];
-      const teacher = normalizeText(textOf(row.querySelector(".jsxm")) || textOf(row.querySelector(".jsxmzc")));
+      const teachingClass = recommended ? row.querySelector(".jxbmc") : null;
+      if (recommended && !teachingClass) continue;
+      const teacher = normalizeText(textOf(row.querySelector(".jsxm")) || textOf(row.querySelector(".jsxmzc"))
+        || textOf(teachingClass?.nextElementSibling?.querySelector("a")));
       const department = normalizeText(textOf(row.querySelector(".kkxymc")));
       const timeText = getMultilineText(row.querySelector(".sksj"));
-      rows.push({ row, teacher, department, timeText, slots: parseScheduleText(timeText) });
+      let schedule = state.rowSchedules.get(row);
+      if (!schedule || schedule.timeText !== timeText) {
+        schedule = { timeText, slots: parseScheduleText(timeText) };
+        state.rowSchedules.set(row, schedule);
+      }
+      rows.push({ row, teacher, department, ...schedule });
     }
-    const course = { panel, heading, nameNode, kcmc, code, courseName, rows, department: firstDepartment(rows), multiTeacher: hasMultipleTeachers(rows) };
+    const course = { panel, heading, nameNode, kcmc, code, courseName, rows, recommended, department: firstDepartment(rows), multiTeacher: hasMultipleTeachers(rows) };
     return course.panel && course.heading && course.kcmc && course.courseName ? course : null;
   }
 
@@ -2038,6 +2893,341 @@
       });
     }
     return selected;
+  }
+
+  function courseSelectionTerm() {
+    const label = document.querySelector("#sysj")?.parentElement?.textContent || "";
+    const pattern = /(\d{4}-\d{4})\s*学年\s*(?:第\s*)?([123])\s*学期/;
+    const termText = label.match(pattern) || (isRecommendedTimetable() && document.body.innerText.match(pattern));
+    return termText ? termText[1] + "_" + termText[2] : "";
+  }
+
+  function ensureTimetableFinder() {
+    const cells = document.querySelectorAll("#myCourseTableZzxk #xskbtable td[id^='td_']");
+    for (const cell of cells) {
+      const match = /^td_([1-7])-(\d{1,2})$/.exec(cell.id);
+      if (!match || cell.querySelector(".jcp-finder-trigger")) continue;
+      const weekday = Number(match[1]);
+      const period = Number(match[2]);
+      const title = `星期${"一二三四五六日"[weekday - 1]}第 ${period} 节`;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "jcp-finder-trigger";
+      button.title = "找通识/公选课";
+      button.setAttribute("aria-label", `${title}，找通识/公选课`);
+      button.innerHTML = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8.5" cy="8.5" r="4.5"/><path d="m12 12 4 4"/></svg>';
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openTimetableFinder(button, title, weekday, period);
+      });
+      cell.classList.add("jcp-finder-cell");
+      cell.appendChild(button);
+    }
+  }
+
+  async function openTimetableFinder(trigger, title, weekday, period) {
+    closeSettingsPanel();
+    const mask = document.createElement("div");
+    mask.className = "jcp-panel-mask";
+    const panel = document.createElement("section");
+    panel.className = "jcp-panel jcp-finder-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", "jcp-finder-heading");
+    panel.innerHTML = `
+      <div class="jcp-panel-header">
+        <h4 id="jcp-finder-heading">找通识/公选课 · ${escapeHtml(title)}</h4>
+        <button type="button" class="jcp-icon-close" aria-label="关闭">×</button>
+      </div>
+      <div class="jcp-panel-body">
+        <p class="jcp-muted jcp-finder-status" role="status">正在读取排课…</p>
+        <div class="jcp-finder-results"></div>
+      </div>`;
+    const close = () => {
+      closeSettingsPanel();
+      trigger.focus({ preventScroll: true });
+    };
+    for (const element of [mask, panel]) {
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "touchstart", "touchend", "click"]) {
+        element.addEventListener(type, (event) => event.stopPropagation());
+      }
+    }
+    mask.addEventListener("click", close);
+    const closeButton = panel.querySelector(".jcp-icon-close");
+    closeButton.addEventListener("click", close);
+    panel.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") close();
+    });
+    document.body.append(mask, panel);
+    closeButton.focus();
+    const status = panel.querySelector(".jcp-finder-status");
+    const results = panel.querySelector(".jcp-finder-results");
+    const term = courseSelectionTerm();
+    if (!term) {
+      status.textContent = "无法识别当前选课学期。";
+      return;
+    }
+    let classes;
+    try {
+      classes = await loadFinderClasses(term);
+    } catch (error) {
+      status.textContent = `暂时无法读取 ${term.replace("_", " 第")} 学期排课 · ${friendlyErrorText(error)}`;
+      return;
+    }
+    if (!panel.isConnected) return;
+    const selectedSlots = collectSelectedSlotsFromCourses(collectSelectedCourses());
+    const matches = [];
+    for (const course of classes) {
+      for (const slot of course.slots) {
+        if (slot.weekday !== weekday || slot.start > period || slot.end < period) continue;
+        matches.push({ ...course, conflict: hasConflict(course.slots, selectedSlots) });
+        break;
+      }
+    }
+    if (!matches.length) {
+      status.textContent = `这个时段没有通识或公选排课（${term.replace("_", " 第")} 学期，共 ${classes.length} 个教学班）。`;
+      return;
+    }
+    for (let i = 0; i < matches.length; i += 1) matches[i].rowIndex = i;
+    let navigating = false;
+    const render = (ratings, message) => {
+      const focusedRow = document.activeElement?.closest("[data-finder-row]")?.dataset.finderRow;
+      const focusedAction = document.activeElement?.matches(".jcp-community-link") ? "a" : "button";
+      const ranked = [];
+      for (const course of matches) ranked.push({ ...course, rating: ratings?.[course.code] });
+      ranked.sort(compareFinderCourses);
+      status.textContent = `${ranked.length} 个教学班 · ${message}`;
+      const rows = [];
+      for (const course of ranked) {
+        const times = [];
+        for (const time of course.times) times.push(escapeHtml(time));
+        rows.push(`
+            <tr data-finder-row="${course.rowIndex}" data-course-code="${escapeHtml(course.code)}">
+              <td><strong>${escapeHtml(course.name)}</strong><small>${escapeHtml(course.code)} · ${escapeHtml(course.category)}</small></td>
+              <td>${escapeHtml(course.teacher || "—")}<small>${escapeHtml(course.campus)}</small></td>
+              <td>${times.join("<br>")}</td>
+              <td data-rating-code="${escapeHtml(course.code)}">${ratingHtml(course.rating)}</td>
+              <td class="jcp-finder-schedule ${course.conflict ? "jcp-finder-conflict" : ""}">${course.conflict ? "有冲突" : "未发现冲突"}</td>
+              <td><span class="jcp-finder-actions">
+                <button type="button" class="jcp-summary-btn" data-index="${rows.length}"${navigating ? " disabled" : ""}>去选课</button>
+                <a class="jcp-community-link" href="${escapeHtml(communitySearchUrl(course.code, course.name))}" target="_blank" rel="noopener noreferrer">选课社区</a>
+              </span></td>
+            </tr>`);
+      }
+      results.innerHTML = `
+        <table class="table table-striped jcp-finder-table">
+          <thead><tr><th scope="col">课程</th><th scope="col">教师 / 校区</th><th scope="col">上课时间</th><th scope="col">社区均分</th><th scope="col" class="jcp-finder-schedule">课表</th><th scope="col">操作</th></tr></thead>
+          <tbody>${rows.join("")}</tbody>
+        </table>`;
+      if (focusedRow) results.querySelector(`[data-finder-row="${focusedRow}"] ${focusedAction}`)?.focus({ preventScroll: true });
+      results.onclick = async (event) => {
+        const button = event.target.closest("button[data-index]");
+        if (!button) return;
+        const course = ranked[Number(button.dataset.index)];
+        if (!course || navigating || state.applyingPreset) return;
+        navigating = true;
+        button.disabled = true;
+        try {
+          await applyPreset({ label: course.name, tabCode: course.tabCode, search: course.code, filters: [], inputs: [], courseSearch: true });
+        } finally {
+          navigating = false;
+          for (const action of results.querySelectorAll("button[data-index]")) action.disabled = false;
+        }
+      };
+    };
+    const cached = state.jcourseCache[FINDER_RATINGS_CACHE_KEY]?.value;
+    render(cached?.ratings, cached ? "无冲突优先，组内按缓存均分降序" : "正在读取社区评分…");
+    let bulk;
+    try {
+      bulk = await loadFinderRatings();
+    } catch (error) {
+      if (!panel.isConnected) return;
+      const auth = error.status === 401 || error.status === 403;
+      const message = auth
+        ? (state.settings.jcourseApiKey ? "社区 API Key 未通过认证，请检查设置" : "社区评分需要认证，可在设置中填写选课社区 API Key")
+        : error.code === "REQUEST_TIMEOUT" ? "读取社区评分超时" : "社区评分暂不可用";
+      status.textContent = `${matches.length} 个教学班 · ${message}${cached ? " · 使用缓存评分" : ""}`;
+      if (auth) return;
+    }
+    if (!panel.isConnected) return;
+    const ratings = Object.assign(Object.create(null), bulk?.ratings || cached?.ratings);
+    const coursesByCode = new Map();
+    for (const course of matches) if (!coursesByCode.has(course.code)) coursesByCode.set(course.code, course);
+    const codes = [...coursesByCode.keys()];
+    let next = 0;
+    let unavailable = !bulk;
+    const trends = [];
+    if (bulk && bulk !== cached) render(ratings, "正在补查社区评分…");
+    else status.textContent = matches.length + " 个教学班 · 正在补查社区评分…";
+    const checkRatings = async () => {
+      while (panel.isConnected && next < codes.length) {
+        const code = codes[next++];
+        try {
+          const course = coursesByCode.get(code);
+          const { sources, partial } = await searchJCourseSources({ code, courseName: course.name }, "", "");
+          if (partial) {
+            unavailable = true;
+            if (ratings[code]) continue;
+          }
+          if (!panel.isConnected) return;
+          const rating = ratingStats(sources);
+          if (!rating.count) continue;
+          rating.aliases = aliasCodesText(course, sources);
+          ratings[code] = rating;
+          updateFinderRating(results, code, rating);
+          if (rating.count >= RECENT_RATING_MIN_COUNT * 2) trends.push({ code, sources, rating });
+        } catch (error) {
+          if (!ratings[code]) unavailable = true;
+        }
+      }
+    };
+    await Promise.all([checkRatings(), checkRatings()]);
+    if (!panel.isConnected) return;
+    render(ratings, unavailable ? "部分社区评分暂不可用 · 无冲突优先" : "无冲突优先，组内按均分降序");
+    for (const { code, sources, rating } of trends) {
+      if (!panel.isConnected) break;
+      const warning = await loadRecentRatingWarning(sources, rating).catch(() => null);
+      if (warning) updateFinderRating(results, code, { ...rating, warning });
+    }
+  }
+
+  function updateFinderRating(results, code, rating) {
+    for (const cell of results.querySelectorAll(`td[data-rating-code="${CSS.escape(code)}"]`)) cell.innerHTML = ratingHtml(rating);
+  }
+
+  function ratingHtml(rating) {
+    if (!rating?.count) return "—";
+    const aliases = rating.aliases ? `<small title="${escapeHtml(rating.aliases)}">含同名课号</small>` : "";
+    const sample = rating.count < MIN_RATING_SAMPLE ? '<span class="jcp-score-sample" title="评分少于 5 条，均分仅供参考">样本少</span>' : "";
+    return `<span class="jcp-score"><strong>${rating.avg.toFixed(1)}</strong><span class="jcp-score-count" aria-label="${rating.count} 条点评" title="${rating.count} 条点评">${REVIEWERS_ICON}${rating.count}</span>${sample}</span>${aliases}${ratingWarningHtml(rating.warning)}`;
+  }
+
+  function ratingWarningHtml(warning) {
+    if (!warning) return "";
+    const direction = warning.avg < warning.overall ? "偏低" : "偏高";
+    return `<span class="jcp-score-warning" title="近一年均分 ${warning.avg.toFixed(1)}，整体均分 ${warning.overall.toFixed(1)}，近期 ${warning.count} 条评分">⚠ 近期${direction} ${warning.avg.toFixed(1)} · ${warning.count} 条</span>`;
+  }
+
+  function compareFinderCourses(left, right) {
+    const leftAverage = left.rating ? Number(left.rating.avg.toFixed(1)) : -1;
+    const rightAverage = right.rating ? Number(right.rating.avg.toFixed(1)) : -1;
+    return Number(left.conflict) - Number(right.conflict)
+      || rightAverage - leftAverage
+      || (right.rating?.count ?? 0) - (left.rating?.count ?? 0)
+      || left.name.localeCompare(right.name, "zh-CN");
+  }
+
+  async function loadFinderClasses(term) {
+    const key = `finder-classes-v2:${term}`;
+    const entry = state.jcourseCache[key];
+    if (entry && Date.now() - entry.time < 86400000) return entry.value;
+    try {
+      const data = await requestJson(`${COURSE_PLUS_DATA}/lessonData_${term}.json`, { anonymous: true, timeout: 12000 });
+      if (!Array.isArray(data)) throw new Error("课表数据格式已变更");
+      const classes = normalizeFinderClasses(data);
+      setCache(state.jcourseCache, key, classes);
+      scheduleCommunityCacheWrite();
+      return classes;
+    } catch (error) {
+      if (entry) return entry.value;
+      throw error;
+    }
+  }
+
+  function normalizeFinderClasses(rows) {
+    const classes = new Map();
+    for (const row of rows) {
+      const category = normalizeText(row.kcxzmc);
+      let tabCode;
+      if (/(?:公共选修|公选)/.test(category)) tabCode = "11";
+      if (/通识/.test(category)) tabCode = "10";
+      const classId = row.jxb_id || row.jxbmc;
+      if (!tabCode || !row.kch || !row.kcmc || !classId) continue;
+      let timeText = normalizeScheduleText(row.sksj);
+      const slots = parseScheduleText(timeText);
+      const day = Number(row.xqj);
+      if (!slots.length && day >= 1 && day <= 7 && (row.cdskjc || row.skjc)) {
+        const periods = row.cdskjc || row.skjc;
+        timeText = `星期${"一二三四五六日"[day - 1]}${periods}{${row.cdqsjsz || row.qsjsz || "1-16周"}}`;
+        slots.push(...parseScheduleText(timeText));
+      }
+      if (!slots.length) continue;
+      const course = classes.get(classId) || {
+        tabCode, category, code: row.kch, name: row.kcmc, campus: row.xqmc,
+        teacher: row.jsxx || row.zjs, slots: [], times: [],
+      };
+      for (const slot of slots) {
+        if (!slotExists(course.slots, slot)) course.slots.push(slot);
+      }
+      for (const part of timeText.split(/[;\n]/)) {
+        const time = part.trim();
+        if (time && !course.times.includes(time)) course.times.push(time);
+      }
+      classes.set(classId, course);
+    }
+    return [...classes.values()];
+  }
+
+  function loadFinderRatings() {
+    const entry = state.jcourseCache[FINDER_RATINGS_CACHE_KEY];
+    if (entry && Date.now() - entry.time < (entry.value.complete ? 86400000 : 300000)) return Promise.resolve(entry.value);
+    if (!state.finderRatings || (state.finderRatings.finished && Date.now() - state.finderRatings.finished > 60000)) {
+      const request = { finished: 0 };
+      request.result = fetchFinderRatings().finally(() => { request.finished = Date.now(); });
+      state.finderRatings = request;
+    }
+    return state.finderRatings.result;
+  }
+
+  async function fetchFinderRatings() {
+    const options = { timeout: COMMUNITY_TIMEOUT_MS };
+    const filters = await requestJCourseJson(`${COURSE_API_BASE}/course/filter`, options);
+    const query = new URLSearchParams({ order_by: "rating_score", page_size: "100" });
+    for (const category of filters.categories || []) {
+      const name = typeof category === "string" ? category : category.name;
+      if (isFinderRatingCategory(name)) query.append("categories", name);
+    }
+    if (!query.has("categories")) throw new Error("未找到社区课程类别");
+    const ratings = Object.create(null);
+    const started = Date.now();
+    let seen = 0;
+    let complete = false;
+    for (let page = 1; page <= 12 && Date.now() - started < COMMUNITY_TIMEOUT_MS; page += 1) {
+      query.set("page", String(page));
+      let data;
+      try {
+        data = await requestJCourseJson(`${COURSE_API_BASE}/course/?${query}`, options);
+      } catch (error) {
+        if (!seen) throw error;
+        break;
+      }
+      if (!Array.isArray(data.items)) throw new Error("社区评分数据格式已变更");
+      let hasRatings = false;
+      for (const item of data.items) {
+        const { avg, count } = item.rating || {};
+        if (count > 0) hasRatings = true;
+        if (!item.code || !Number.isFinite(avg) || !(count > 0)) continue;
+        const rating = ratings[item.code] || { avg: 0, count: 0 };
+        const total = rating.count + count;
+        rating.avg = (rating.avg * rating.count + avg * count) / total;
+        rating.count = total;
+        ratings[item.code] = rating;
+      }
+      seen += data.items.length;
+      if (!hasRatings || seen >= data.total) {
+        complete = true;
+        break;
+      }
+    }
+    const result = { ratings, complete };
+    setCache(state.jcourseCache, FINDER_RATINGS_CACHE_KEY, result);
+    scheduleCommunityCacheWrite();
+    return result;
+  }
+
+  function isFinderRatingCategory(name) {
+    const category = String(name || "").split(/[（(]/)[0].trim();
+    return /^(?:通选|通识.*|公选.*|公共选修.*|人文学科|人文社科|工程科学与技术|社会科学|科学文化|自然科学|艺术修养)$/.test(category);
   }
 
   function selectedCourseLabel(node, fallback) {
@@ -2098,7 +3288,7 @@
       if (detailRow && detailRow.classList && detailRow.classList.contains("jcp-row-summary-detail")) {
         detailRow.classList.toggle("jcp-hidden-conflict", rowConflict && state.settings.hideConflicts);
       }
-      removeOwned(entry.row, ".jcp-row-status");
+      if (!rowSelected && !rowConflict) removeOwned(entry.row, ".jcp-row-status");
       if (rowSelected) {
         selectedRows += 1;
         addRowStatus(entry.row, "已选", "jcp-selected-tag");
@@ -2141,7 +3331,6 @@
   function updateHeadingConflictStatus(course, conflicts, pending, selectedRows, conflictMatches) {
     const info = ensureHeadingRight(course);
     if (!info) return;
-    removeOwned(info, ".jcp-heading-status");
     const total = course.rows.length;
     let text = "不冲突";
     let className = "jcp-ok-tag";
@@ -2161,27 +3350,30 @@
     if (conflicts > 0 && conflictMatches && conflictMatches.length) {
       addConflictStatus(info, `${text} · ${conflictMatches.length}门`, conflictMatches, "jcp-heading-status");
     } else {
-      const tag = document.createElement("span");
-      tag.className = `jcp-badge jcp-heading-status ${className}`;
-      tag.textContent = text;
-      info.appendChild(tag);
+      setPlainStatus(info, text, className, "jcp-heading-status");
     }
     normalizeHeadingRatingPosition(course);
-    updateTeacherBadge(course, info);
   }
 
   function ensureSummaryButton(course) {
     const info = ensureHeadingRight(course);
     if (!info) return;
     if (hasMultipleTeachingClasses(course)) {
-      removeOwned(info, ".jcp-summary-btn, .jcp-community-link");
+      removeOwned(info, ".jcp-review-actions, .jcp-community-link");
       removeOwned(course.heading, ".jcp-heading-summary-line");
       ensureRowSummaryButtons(course);
       return;
     }
     removeOwned(course.panel, ".jcp-row-summary-wrap");
     ensureCommunityLink(course, info);
-    if (info.querySelector(".jcp-summary-btn")) return;
+    ensureReviewActions(course, null, info);
+  }
+
+  function ensureReviewActions(course, entry, container) {
+    if (container.querySelector(".jcp-review-actions")) return;
+    const actions = document.createElement("span");
+    actions.className = "jcp-review-actions";
+    ensureRatingButton(course, entry, actions);
     const button = document.createElement("button");
     button.type = "button";
     button.className = "jcp-summary-btn jcp-primary";
@@ -2189,10 +3381,23 @@
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      event.stopImmediatePropagation();
-      runCourseSummary(course, course.rows[0] || null, button);
+      const row = entry || course.rows[0] || null;
+      const card = entry
+        ? entry.row.nextElementSibling?.querySelector(".jcp-row-summary-card")
+        : course.panel.querySelector(".jcp-summary-card");
+      if (card?.hidden) {
+        card.hidden = false;
+        const detail = card.closest(".jcp-row-summary-detail");
+        if (detail) detail.hidden = false;
+        if (card.querySelector(".jcp-summary-grid")) {
+          button.textContent = "重新总结";
+          return;
+        }
+      }
+      runCourseSummary(course, row, button);
     });
-    info.appendChild(button);
+    actions.appendChild(button);
+    container.appendChild(actions);
   }
 
   function hasMultipleTeachingClasses(course) {
@@ -2201,23 +3406,14 @@
 
   function ensureHeadingRight(course) {
     if (!course.heading) return null;
-    const title = course.heading.querySelector(".panel-title") || course.heading;
-    let info = title.querySelector(".jcp-heading-right");
+    let info = course.heading.querySelector(".jcp-heading-right");
     if (!info) {
       info = document.createElement("span");
-      info.className = "jcp-info jcp-heading-right";
-      title.appendChild(info);
+      info.className = "jcp-heading-right";
+      course.heading.setAttribute("data-jcp-course-heading", "");
+      course.heading.appendChild(info);
     }
     return info;
-  }
-
-  function updateTeacherBadge(course, info) {
-    removeOwned(info, ".jcp-teacher-status");
-    if (!hasMultipleTeachingClasses(course)) return;
-    const tag = document.createElement("span");
-    tag.className = "jcp-badge jcp-warning jcp-teacher-status";
-    tag.textContent = `${course.rows.length} 个教学班`;
-    info.appendChild(tag);
   }
 
   function ensureRowSummaryButtons(course) {
@@ -2225,80 +3421,98 @@
       const entry = course.rows[i];
       const target = entry.row.querySelector(".an") || entry.row.lastElementChild || entry.row;
       target.classList.add("jcp-action-cell");
-      if (target.querySelector(".jcp-row-summary-wrap")) continue;
+      const current = target.querySelector(".jcp-row-summary-wrap");
+      if (current) {
+        ensureCommunityLink(course, current, entry);
+        continue;
+      }
       const wrap = document.createElement("span");
       wrap.className = "jcp-row-summary-wrap";
-      const link = document.createElement("a");
-      link.className = "jcp-community-link";
-      link.href = "https://course.sjtu.plus/course";
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = "选课社区";
-      link.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        openCommunityCourse(course, entry, link);
-      });
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "jcp-summary-btn jcp-primary";
-      button.textContent = "总结评价";
-      button.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        runCourseSummary(course, entry, button);
-      });
-      wrap.appendChild(link);
-      wrap.appendChild(button);
+      ensureCommunityLink(course, wrap, entry);
+      ensureReviewActions(course, entry, wrap);
       target.appendChild(wrap);
     }
   }
 
-  function ensureCommunityLink(course, info) {
-    if (info.querySelector(".jcp-community-link")) return;
-    const link = document.createElement("a");
+  function ensureRatingButton(course, entry, container) {
+    if (container.querySelector(".jcp-score-button")) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "jcp-summary-btn jcp-score-button";
+    button.setAttribute("aria-live", "polite");
+    button.textContent = "查看评分";
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      button.disabled = true;
+      button.textContent = "读取评分…";
+      try {
+        const { course: fresh, rowEntry } = await prepareExpandedCourse(course, entry, true);
+        if (hasMultipleTeachingClasses(fresh) && !rowEntry) {
+          scheduleScan();
+          return;
+        }
+        const teacher = rowEntry?.teacher || firstTeacher(fresh.rows);
+        if (!teacher) throw new Error("缺少具体老师信息，请展开教学班后重试");
+        const { sources, partial } = await searchJCourseSources(fresh, teacher, rowEntry?.department || fresh.department);
+        const rating = ratingStats(sources);
+        updateCommunityLink(container.closest(".jcp-heading-right, .jcp-row-summary-wrap"), partial ? null : sources);
+        const aliases = aliasCodesText(fresh, sources);
+        button.title = partial ? "仅获取到部分社区数据，点击重试" : aliases ? "含同名课号 " + aliases : "";
+        button.innerHTML = rating.count ? ratingHtml(rating) : "暂无评分";
+        const content = button.innerHTML;
+        void loadRecentRatingWarning(sources, rating).then((warning) => {
+          if (warning && button.isConnected && button.innerHTML === content) button.innerHTML = ratingHtml({ ...rating, warning });
+        }).catch(() => {});
+      } catch (error) {
+        button.textContent = "重试评分";
+        button.title = friendlyErrorText(error);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    container.appendChild(button);
+  }
+
+  function ensureCommunityLink(course, info, entry = course.rows[0]) {
+    const searchUrl = communitySearchUrl(course.code, course.courseName, entry?.teacher);
+    const existing = info.querySelector(".jcp-community-link");
+    if (existing?.dataset.searchUrl === searchUrl) return;
+    const link = existing || document.createElement("a");
     link.className = "jcp-community-link";
-    link.href = "https://course.sjtu.plus/course";
+    link.href = searchUrl;
+    link.dataset.searchUrl = link.href;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.textContent = "选课社区";
-    link.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      openCommunityCourse(course, course.multiTeacher ? null : course.rows[0] || null, link);
-    });
-    info.appendChild(link);
+    if (!existing) {
+      link.addEventListener("click", (event) => event.stopPropagation());
+      info.appendChild(link);
+    }
+    const teacher = entry?.teacher || firstTeacher(course.rows);
+    const department = entry?.department || course.department;
+    updateCommunityLink(info, getCache(state.jcourseCache, jcourseSourcesKey(course, teacher, department))?.sources);
   }
 
-  async function openCommunityCourse(course, rowEntry, link) {
-    const oldText = link.textContent;
-    link.textContent = "匹配中...";
-    try {
-      const prepared = await prepareExpandedCourse(course, rowEntry, true);
-      course = prepared.course;
-      rowEntry = prepared.rowEntry;
-      if (course.multiTeacher && (!rowEntry || !rowEntry.teacher)) throw new Error("多教师课程需要先选择具体教学班");
-      const teacher = rowEntry && rowEntry.teacher ? rowEntry.teacher : firstTeacher(course.rows);
-      const sourceResult = await searchJCourseSources(course, teacher, rowEntry && rowEntry.department ? rowEntry.department : course.department);
-      if (!sourceResult || !sourceResult.sources || !sourceResult.sources.length) throw new Error("未匹配到 jCourse 课程");
-      const url = `https://course.sjtu.plus/course/${encodeURIComponent(sourceResult.sources[0].course.id)}`;
-      link.href = url;
-      window.open(url, "_blank", "noopener,noreferrer");
-    } catch (error) {
-      const message = error && error.message ? error.message : String(error);
-      reportError(`选课社区跳转失败：${course.code} ${course.courseName}`, message);
-    } finally {
-      link.textContent = oldText;
-    }
+  function updateCommunityLink(container, sources) {
+    const link = container?.querySelector(".jcp-community-link");
+    if (!link) return;
+    link.href = sources?.length === 1
+      ? `https://course.sjtu.plus/course/${encodeURIComponent(sources[0].course.id)}`
+      : link.dataset.searchUrl;
+  }
+
+  function communitySearchUrl(code, name, teacher) {
+    const normalizedTeacher = normalizeTeacherName(teacher);
+    const teacherName = normalizedTeacher && !normalizedTeacher.includes(",") ? normalizedTeacher : "";
+    const query = name ? [name, teacherName].join(" ").trim() : code;
+    return `https://course.sjtu.plus/course?q=${encodeURIComponent(query)}`;
   }
 
   async function runCourseSummary(course, rowEntry, button) {
     button.disabled = true;
     button.textContent = "总结中…";
     let result = ensureSummaryResult(course, rowEntry);
+    let loadingReviews = false;
     const initialTeacher = rowEntry && rowEntry.teacher ? rowEntry.teacher : firstTeacher(course.rows);
     renderSummaryState(result, { teacher: initialTeacher, status: "正在准备评价…", loading: true });
     try {
@@ -2315,40 +3529,53 @@
       const department = rowEntry && rowEntry.department ? rowEntry.department : course.department;
       renderSummaryState(result, { teacher, status: "正在读取选课社区评价…", loading: true });
       if (!teacher) throw new Error("缺少具体老师信息，无法进行评价总结");
+      loadingReviews = true;
       const sourceResult = await searchJCourseSources(course, teacher, department);
-      if (!sourceResult || !sourceResult.sources || !sourceResult.sources.length) throw new Error(`jCourse 未匹配：${course.code} ${course.courseName}${department ? `（学院：${department}）` : "（缺少开课学院）"}`);
+      if (!sourceResult.sources.length) throw new Error(`未匹配到选课社区评价：${course.code} ${course.courseName}`);
       const sources = sourceResult.sources;
+      updateCommunityLink(button.closest(".jcp-heading-right, .jcp-row-summary-wrap"), sourceResult.partial ? null : sources);
       if (!hasMultipleTeachingClasses(course)) updateHeadingRating(course, sources);
-      const sourceText = oldCodeSourcesText(course, sources);
+      const sourceText = aliasCodesText(course, sources);
       const teacherText = matchedTeacherSourcesText(sources);
       const loadingMeta = summaryMetaHtml(course, sources, sourceText, teacherText, false);
-      renderSummaryState(result, { teacher, status: "正在生成总结…", loading: true, metaHtml: loadingMeta });
-      const summarizingSince = Date.now();
+      renderSummaryState(result, { teacher, status: "正在读取选课社区评价…", loading: true, metaHtml: loadingMeta });
       const reviews = await fetchReviewsForSources(sources);
+      loadingReviews = false;
       if (!reviews.length) {
-        await waitUntilElapsed(summarizingSince, 100);
         renderSummaryState(result, { teacher, status: "暂无评价可总结", metaHtml: loadingMeta });
         return;
       }
       const stale = isPossiblyStale(reviews);
       const provider = activeProvider();
       if (!provider) throw new Error("未选择 LLM 来源");
-      if (!provider.key) throw new Error(`${provider.label} API Key 未配置`);
-      const summary = await summarizeReviews(provider, sources, reviews);
+      if (!provider.key && provider.id !== CAMPUS_CHAT_PROVIDER.id) throw new Error(`${provider.label} API Key 未配置`);
+      renderSummaryState(result, { teacher, status: "正在生成总结…", loading: true, metaHtml: loadingMeta });
+      const summarizingSince = Date.now();
+      const summary = await summarizeReviews(provider, sources, reviews, (stage) => {
+        const status = stage === "reasoning" ? "交大对话正在推理…" : "正在接收总结…";
+        renderSummaryState(result, { teacher, status, loading: true, metaHtml: loadingMeta });
+      });
       await waitUntilElapsed(summarizingSince, 100);
       renderSummaryState(result, {
         teacher,
         summary,
         metaHtml: summaryMetaHtml(course, sources, sourceText, teacherText, stale),
       });
+      void loadRecentRatingWarning(sources, ratingStats(sources)).catch(() => null).then((warning) => {
+        if (warning && result?.isConnected && result.querySelector(".jcp-summary-grid")) {
+          result.querySelector(".jcp-summary-meta").insertAdjacentHTML("beforeend", ratingWarningHtml(warning));
+        }
+      });
     } catch (error) {
-      const message = friendlyErrorText(error);
+      const message = loadingReviews && error.code === "REQUEST_TIMEOUT"
+        ? "读取选课社区评价超时，请稍后重试"
+        : friendlyErrorText(error);
       result = ensureSummaryResult(course, rowEntry) || result;
       renderSummaryState(result, { teacher: rowEntry && rowEntry.teacher ? rowEntry.teacher : initialTeacher, status: message, error: true });
       reportError(`课程总结失败：${course.code} ${course.courseName}`, error);
     } finally {
       button.disabled = false;
-      button.textContent = "重新总结";
+      button.textContent = result?.hidden && result.querySelector(".jcp-summary-grid") ? "查看总结" : "重新总结";
     }
   }
 
@@ -2438,6 +3665,19 @@
     if (!card) {
       card = document.createElement("div");
       card.className = `${className} jcp-summary-card`;
+      card.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (!event.target.closest(".jcp-summary-dismiss")) return;
+        const detail = card.closest(".jcp-row-summary-detail");
+        const owner = detail?.previousElementSibling || card.closest(".panel");
+        const button = owner?.querySelector(".jcp-review-actions .jcp-primary");
+        card.hidden = true;
+        if (detail) detail.hidden = true;
+        if (button && !button.disabled) {
+          button.textContent = card.querySelector(".jcp-summary-grid") ? "查看总结" : "重新总结";
+          button.focus({ preventScroll: true });
+        }
+      });
       card.innerHTML = '<div class="jcp-summary-card-head"></div><div class="jcp-summary-card-body"></div><div class="jcp-summary-meta"></div>';
       container.appendChild(card);
     }
@@ -2450,7 +3690,7 @@
     const body = card.querySelector(".jcp-summary-card-body");
     const meta = card.querySelector(".jcp-summary-meta");
     const teacher = options && options.teacher ? `<span class="jcp-summary-context">${escapeHtml(options.teacher)}</span>` : "";
-    if (head) head.innerHTML = `<strong>评价总结</strong>${teacher}`;
+    if (head) head.innerHTML = `<strong>评价总结</strong>${teacher}<button type="button" class="jcp-summary-dismiss" aria-label="收起评价总结" title="收起评价总结">×</button>`;
     if (body) {
       if (options && options.summary) {
         body.innerHTML = summaryGridHtml(options.summary);
@@ -2462,7 +3702,6 @@
     }
     if (meta) {
       meta.innerHTML = options && options.metaHtml ? options.metaHtml : "";
-      meta.style.display = meta.innerHTML ? "flex" : "none";
     }
   }
 
@@ -2485,7 +3724,9 @@
   function summaryMetaHtml(course, sources, sourceText, teacherText, stale) {
     const extras = [];
     if (hasMultipleTeachingClasses(course)) extras.push(metaChipHtml("评分", formatSourcesRating(sources), "jcp-rating"));
-    if (sourceText) extras.push(metaChipHtml("旧课号", sourceText, "jcp-warning"));
+    const { count } = ratingStats(sources);
+    if (count > 0 && count < MIN_RATING_SAMPLE) extras.push(metaChipHtml("", `仅 ${count} 条评分`, "jcp-warning"));
+    if (sourceText) extras.push(metaChipHtml("同名课号", sourceText, "jcp-warning"));
     if (teacherText) extras.push(metaChipHtml("教师", teacherText, "jcp-warning"));
     if (stale) extras.push(metaChipHtml("", "评价可能过时", "jcp-warning"));
     return extras.join("");
@@ -2616,7 +3857,7 @@
   }
 
   function findRatingAnchor(course) {
-    return findNativeStatusNode(course);
+    return findNativeStatusNode(course) || (course.recommended ? course.kcmc : null);
   }
 
   function normalizeHeadingRatingPosition(course) {
@@ -2712,8 +3953,9 @@
   function normalizeTeacherName(text) {
     return normalizeText(text)
       .replace(/[（(].*?[）)]/g, "")
-      .replace(/、/g, ",")
-      .replace(/\s+/g, "");
+      .replace(/\s+/g, "")
+      .replace(/[、,，;；]+/g, ",")
+      .replace(/^,|,$/g, "");
   }
 
   function isPossiblyStale(reviews) {
@@ -2730,96 +3972,166 @@
     return oldCount >= 2;
   }
 
-  async function searchJCourseSources(course, teacher, department) {
+  function jcourseSourcesKey(course, teacher, department) {
     const normalizedTeacher = normalizeTeacherName(teacher);
-    const cacheKey = stableKey(["sources-v3", course.code, course.courseName, normalizedTeacher, department, course.multiTeacher ? "multi" : "single", state.settings.jcourseApiKey ? "key" : "session"]);
+    return stableKey(["sources-v5", course.code, course.courseName, normalizedTeacher, department, state.settings.jcourseApiKey ? "key" : "session"]);
+  }
+
+  async function searchJCourseSources(course, teacher, department) {
+    const cacheKey = jcourseSourcesKey(course, teacher, department);
     const cached = getCache(state.jcourseCache, cacheKey);
     if (cached !== undefined) return cached;
-    const queries = jcourseSearchQueries(course, teacher);
+    const queries = uniqueStrings(compactValues([normalizeText(course.courseName), normalizeText(course.code)]));
     const candidates = [];
-    for (let qIndex = 0; qIndex < queries.length; qIndex += 1) {
-      const q = queries[qIndex];
-      const data = await requestJCourseJson(`${COURSE_API_BASE}/course/?q=${encodeURIComponent(q)}&page=1&page_size=20`);
-      const items = Array.isArray(data.items) ? data.items : [];
-      for (let i = 0; i < items.length; i += 1) {
-        if (!sourceExists(candidates, items[i].id)) candidates.push({ course: items[i], queryIndex: qIndex });
+    let error;
+    const requests = [];
+    for (const query of queries) requests.push(fetchJCourseMatches(query));
+    const responses = await Promise.allSettled(requests);
+    for (const response of responses) {
+      if (response.status === "rejected") { error = response.reason; continue; }
+      for (const item of response.value) {
+        if (!sourceExists(candidates, item.id)) candidates.push({ course: item });
       }
     }
-
+    if (error && !teacher && !department) {
+      let exact = false;
+      for (const { course: item } of candidates) {
+        if (course.code && normalizeText(item.code).toUpperCase() === normalizeText(course.code).toUpperCase()) exact = true;
+      }
+      if (!exact) throw error;
+    }
     const found = pickJCourseMatches(candidates, course, teacher, department);
+    if (error && !found.length) throw error;
     const value = { sources: found };
+    if (error) return { ...value, partial: true };
     setCache(state.jcourseCache, cacheKey, value);
-    saveJson(JCACHE_KEY, state.jcourseCache);
+    scheduleCommunityCacheWrite();
     return value;
   }
 
-  function jcourseSearchQueries(course, teacher) {
-    const name = normalizeText(course && course.courseName ? course.courseName : "");
-    const teacherName = normalizeText(teacher);
-    return uniqueStrings(compactValues([
-      teacherName && name ? `${name} ${teacherName}` : "",
-      name,
-    ]));
+  async function fetchJCourseMatches(query) {
+    const key = stableKey(["course-query-v2", query, state.settings.jcourseApiKey ? "key" : "session"]);
+    const cached = getCache(state.jcourseCache, key);
+    if (cached !== undefined) return cached;
+    const items = [];
+    for (let page = 1; page <= 5; page += 1) {
+      const data = await requestJCourseJson(`${COURSE_API_BASE}/course/?q=${encodeURIComponent(query)}&page=${page}&page_size=20`);
+      if (!Array.isArray(data.items)) throw new Error("社区评分数据格式已变更");
+      for (const { id, code, name, department, main_teacher, rating } of data.items) {
+        if (id != null) items.push({ id, code, name, department, main_teacher: { name: main_teacher?.name }, rating });
+      }
+      if (data.items.length < 20 || page * 20 >= data.total) break;
+    }
+    setCache(state.jcourseCache, key, items);
+    scheduleCommunityCacheWrite();
+    return items;
+  }
+
+  async function loadRecentRatingWarning(sources, overall) {
+    if (overall.count < RECENT_RATING_MIN_COUNT * 2) return null;
+    const ids = [];
+    for (const { course } of sources) ids.push(course.id);
+    const key = stableKey(["recent-rating-v1", ...ids.sort(), overall.avg, overall.count, state.settings.jcourseApiKey ? "key" : "session"]);
+    const entry = state.jcourseCache[key];
+    if (entry && Date.now() - entry.time < 86400000) return entry.value;
+    const cutoff = Date.now() - RECENT_RATING_DAYS * 86400000;
+    const scores = [];
+    for (const { course } of sources) {
+      if (!Number(course.rating?.count)) continue;
+      let seen = 0;
+      let lastTimestamp = Infinity;
+      for (let page = 1; page <= 4; page += 1) {
+        const data = await requestJCourseJson(`${COURSE_API_BASE}/course/${encodeURIComponent(course.id)}/review?order_by=created_at&page=${page}&page_size=20`, { timeout: 6000 });
+        if (!Array.isArray(data.items)) return null;
+        for (const item of data.items) {
+          const review = item.review || item;
+          const timestamp = Date.parse(review.created_at);
+          if (!Number.isFinite(timestamp) || timestamp > lastTimestamp) return null;
+          lastTimestamp = timestamp;
+          const score = Number(review.rating);
+          if (timestamp >= cutoff && score >= 1 && score <= 5) scores.push(score);
+        }
+        seen += data.items.length;
+        if (lastTimestamp < cutoff || seen >= (data.total ?? course.rating.count)) break;
+        if (!data.items.length || page === 4) return null;
+      }
+    }
+    const warning = recentRatingDifference(scores, overall);
+    setCache(state.jcourseCache, key, warning);
+    scheduleCommunityCacheWrite();
+    return warning;
+  }
+
+  function recentRatingDifference(scores, overall) {
+    const count = scores.length;
+    if (count < RECENT_RATING_MIN_COUNT || overall.count - count < RECENT_RATING_MIN_COUNT) return null;
+    let sum = 0;
+    for (const score of scores) sum += score;
+    const avg = sum / count;
+    let squaredError = 0;
+    for (const score of scores) squaredError += (score - avg) ** 2;
+    const uncertainty = 2.4 * Math.sqrt(squaredError / (count * (count - 1)));
+    const gap = Math.abs(avg - overall.avg);
+    if (gap < 1 || gap - uncertainty < 0.5) return null;
+    return { avg, overall: overall.avg, count };
+  }
+
+  function normalizedCourseTitle(value) {
+    return normalizeText(value).normalize("NFKC").toLowerCase().replace(/[\s()【】「」《》“”‘’·:、,。]+/gu, "");
   }
 
   function pickJCourseMatches(candidates, course, teacher, department) {
-    const levels = [
-      { teacher: true, name: true, minScore: 105 },
-      { teacher: false, name: true, minScore: 80 },
-    ];
+    const code = normalizeText(course.code).toUpperCase();
+    const title = normalizedCourseTitle(course.courseName);
+    const normalized = normalizeTeacherName(teacher);
+    if (teacher && !normalized) return [];
+    const teachers = normalized ? normalized.split(",") : [];
+    const departments = new Set();
+    const titleUnits = new Set();
+    for (const { course: item } of candidates) {
+      const unit = normalizeDepartment(item.department);
+      if (!unit) continue;
+      if (code && normalizeText(item.code).toUpperCase() === code) departments.add(unit);
+      if (title && normalizedCourseTitle(item.name) === title) titleUnits.add(unit);
+    }
+    if (department) {
+      departments.clear();
+      departments.add(department);
+    }
     const found = [];
-    for (let levelIndex = 0; levelIndex < levels.length; levelIndex += 1) {
-      const level = levels[levelIndex];
-      if (course.multiTeacher && !level.teacher) continue;
-      for (let i = 0; i < candidates.length; i += 1) {
-        const item = candidates[i].course;
-        if (!departmentMatches(item, department)) continue;
-        const score = scoreCourseMatch(item, course, teacher, level.teacher, level.name);
-        if (score >= level.minScore && !sourceExists(found, item.id)) found.push({ course: item, score });
+    for (const { course: item } of candidates) {
+      const exactCode = code && normalizeText(item.code).toUpperCase() === code;
+      const sameTitle = title && normalizedCourseTitle(item.name) === title;
+      let sameTeacher = false;
+      if (teachers.length) {
+        for (const name of normalizeTeacherName(item.main_teacher?.name).split(",")) {
+          if (teachers.includes(name)) sameTeacher = true;
+        }
       }
-    }
-    found.sort((a, b) => b.score - a.score);
-    return found;
-  }
-
-  function scoreCourseMatch(item, course, teacher, requireTeacher, requireName) {
-    let score = 0;
-    const itemCode = normalizeText(item.code || "");
-    const itemName = normalizeText(item.name || "");
-    const itemTeacher = normalizeText(item.main_teacher && item.main_teacher.name ? item.main_teacher.name : "");
-    const normalizedTeacher = normalizeTeacherName(teacher);
-    const normalizedItemTeacher = normalizeTeacherName(itemTeacher);
-    const nameExact = Boolean(course.courseName && itemName === course.courseName);
-    const nameLoose = Boolean(course.courseName && (itemName.indexOf(course.courseName) >= 0 || course.courseName.indexOf(itemName) >= 0));
-    const codeExact = Boolean(course.code && itemCode.toUpperCase() === course.code.toUpperCase());
-    const teacherMatch = Boolean(normalizedTeacher && normalizedItemTeacher && (normalizedTeacher.indexOf(normalizedItemTeacher) >= 0 || normalizedItemTeacher.indexOf(normalizedTeacher) >= 0));
-    if (requireTeacher && !teacherMatch) return 0;
-    if (requireName && !nameLoose && !nameExact) return 0;
-    if (nameExact) score += 90;
-    else if (nameLoose) score += 45;
-    if (codeExact) score += 25;
-    if (teacherMatch) score += 35;
-    if (item.rating && Number(item.rating.count) > 0) score += Math.min(10, Number(item.rating.count));
-    return score;
-  }
-
-  function oldCodeSourceText(localCourse, matchedCourse) {
-    const localCode = normalizeText(localCourse && localCourse.code ? localCourse.code : "").toUpperCase();
-    const matchedCode = normalizeText(matchedCourse && matchedCourse.code ? matchedCourse.code : "").toUpperCase();
-    if (!localCode || !matchedCode || localCode === matchedCode) return "";
-    return `匹配旧课号: ${matchedCourse.code}`;
-  }
-
-  function oldCodeSourcesText(localCourse, sources) {
-    const codes = [];
-    for (let i = 0; i < sources.length; i += 1) {
-      const text = oldCodeSourceText(localCourse, sources[i].course);
-      if (text) {
-        const code = sources[i].course.code;
-        if (codes.indexOf(code) === -1) codes.push(code);
+      if (teachers.length && !sameTeacher) continue;
+      if (!exactCode) {
+        if (!sameTitle) continue;
+        if (!sameTeacher && !departments.size && titleUnits.size > 1) continue;
+        if (departments.size && item.department) {
+          let matched = false;
+          for (const unit of departments) if (departmentMatches(item, unit)) matched = true;
+          if (!matched) continue;
+        }
       }
+      found.push({ course: item, score: (exactCode ? 2 : 0) + (sameTitle ? 1 : 0) });
     }
-    return codes.length ? codes.join(",") : "";
+    return found.sort((a, b) => b.score - a.score || Number(b.course.rating?.count || 0) - Number(a.course.rating?.count || 0));
+  }
+
+  function aliasCodesText(localCourse, sources) {
+    const code = normalizeText(localCourse.code).toUpperCase();
+    if (!code) return "";
+    const aliases = new Set();
+    for (const { course } of sources) {
+      const alias = normalizeText(course.code).toUpperCase();
+      if (alias && alias !== code) aliases.add(alias);
+    }
+    return [...aliases].join(", ");
   }
 
   function matchedTeacherSourcesText(sources) {
@@ -2842,7 +4154,7 @@
   function formatHeadingRating(sources) {
     const stats = ratingStats(sources);
     if (!stats.count) return "暂无评分";
-    return `均分 ${stats.avg.toFixed(1)}`;
+    return `均分 ${stats.avg.toFixed(1)}${stats.count < MIN_RATING_SAMPLE ? " · 样本少" : ""}`;
   }
 
   function formatRatingTooltip(sources) {
@@ -2914,13 +4226,34 @@
     const data = await requestJCourseJson(`${COURSE_API_BASE}/course/${encodeURIComponent(courseId)}/review?order_by=like_count&page=1&page_size=${pageSize}`);
     const reviews = Array.isArray(data.items) ? data.items : [];
     setCache(state.jcourseCache, cacheKey, reviews);
-    saveJson(JCACHE_KEY, state.jcourseCache);
+    scheduleCommunityCacheWrite();
     return reviews;
   }
 
-  async function summarizeReviews(provider, sources, reviews) {
+  async function summarizeReviews(provider, sources, reviews, onProgress) {
     const dimensions = state.settings.dimensions;
-    const model = provider.model;
+    const campusChat = provider.id === CAMPUS_CHAT_PROVIDER.id;
+    let model = provider.model || (campusChat ? state.campusChatModel : "");
+    if (campusChat && !model) {
+      const config = await requestCampusChat(`${CAMPUS_CHAT_ORIGIN}/api/config`);
+      if (!Object.hasOwn(config, "default_models")) throw campusChatError("请先在同一浏览器打开交大对话并完成 jAccount 登录");
+      const models = await requestCampusChat(`${CAMPUS_CHAT_ORIGIN}/api/models`);
+      const available = new Set();
+      for (const entry of Array.isArray(models.data) ? models.data : []) {
+        if (entry.id && entry.owned_by !== "arena") available.add(entry.id);
+      }
+      if (available.has("auto")) model = "auto";
+      else {
+        for (const id of String(config.default_models || "").split(",")) {
+          if (!available.has(id.trim())) continue;
+          model = id.trim();
+          break;
+        }
+        if (!model) model = available.values().next().value;
+      }
+      if (!model) throw campusChatError("交大对话没有可用模型，可在设置中填写模型 ID");
+      state.campusChatModel = model;
+    }
     const reviewLimit = normalizeReviewLimit(state.settings.summaryReviewLimit);
     const cacheKey = stableKey(["summary", provider.id, provider.endpoint, sourcesFingerprint(sources), latestReviewFingerprint(reviews), dimensionsKey(dimensions), model, reviewLimit]);
     const cached = getCache(state.llmCache, cacheKey);
@@ -2939,7 +4272,7 @@
 
     const prompt = [
       `评价来源数：${sources.length}`,
-      "请只基于下面最新的学生评价总结，不要使用外部知识。",
+      "仅依据给出的评价，直接输出简短 JSON。证据不足就写未知。",
       `维度要求：${dimensionPromptText(dimensions)}`,
       "返回严格 JSON，key 使用维度名。",
       "“是否”维度的值必须以“是”、“否”或“未知”开头，可以追加一组中文括号作简短解释，例如“是（线下签到）”。",
@@ -2949,14 +4282,16 @@
       reviewText,
     ].join("\n");
 
-    const response = await requestJson(provider.endpoint, {
+    const headers = { "Content-Type": "application/json" };
+    if (!campusChat) headers.Authorization = `Bearer ${provider.key}`;
+    const request = campusChat ? requestCampusChat : requestJson;
+    const response = await request(provider.endpoint, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${provider.key}`,
-        "Content-Type": "application/json",
-      },
+      headers,
+      onProgress,
       data: {
         model,
+        stream: campusChat,
         temperature: 0.2,
         messages: [
           { role: "system", content: "你是交大选课助手+。只输出符合要求的 JSON，不要输出 Markdown。" },
@@ -2965,10 +4300,81 @@
       },
     });
     const content = response && response.choices && response.choices[0] && response.choices[0].message ? response.choices[0].message.content : "";
+    if (typeof content !== "string" || !content.trim()) throw new Error("模型未返回总结，请稍后重试或切换模型");
     const summary = formatSummary(content, dimensions);
     setCache(state.llmCache, cacheKey, summary);
     saveJson(LCACHE_KEY, state.llmCache);
     return summary;
+  }
+
+  async function requestCampusChat(url, options = {}) {
+    if (new URL(url).origin !== CAMPUS_CHAT_ORIGIN) throw new Error("交大对话地址无效");
+    const generating = options.method === "POST";
+    let receivedHeaders = false;
+    let stage = "";
+    let idleTimer;
+    let timedOut = "";
+    const controller = new AbortController();
+    const abort = (reason) => {
+      if (controller.signal.aborted) return;
+      timedOut = reason;
+      controller.abort();
+    };
+    const totalTimer = setTimeout(() => abort("total"), generating ? CAMPUS_CHAT_MAX_GENERATION_MS : 15000);
+    const resetIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => abort("idle"), CAMPUS_CHAT_STREAM_IDLE_MS);
+    };
+    if (generating) resetIdle();
+    try {
+      const response = await fetch(url, {
+        method: options.method || "GET",
+        headers: options.headers,
+        body: options.data ? JSON.stringify(options.data) : undefined,
+        credentials: "include",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      receivedHeaders = true;
+      if (!response.ok) throw Object.assign(new Error("交大对话请求失败"), { status: response.status });
+      if (generating) resetIdle();
+      const body = generating && response.headers.get("content-type")?.includes("text/event-stream")
+        ? await readCompletionResponse(response.body, (nextStage) => {
+          resetIdle();
+          if (!nextStage || nextStage === stage || stage === "answer") return;
+          stage = nextStage;
+          options.onProgress?.(stage);
+        })
+        : await response.json();
+      if (body.error) throw new Error("交大对话返回生成错误");
+      return body;
+    } catch (error) {
+      if (error.status === 401 || (!generating && error.name === "SyntaxError")) {
+        state.campusChatModel = "";
+        throw campusChatError("请先在同一浏览器打开交大对话并完成 jAccount 登录");
+      }
+      if (error.status === 403) throw campusChatError("交大对话拒绝访问，请检查网页登录状态和模型权限");
+      if (error.status === 429) throw campusChatError("交大对话请求过于频繁，请稍后重试");
+      if (error.status === 408 || error.status === 504) throw campusChatError(`交大对话服务返回超时（HTTP ${error.status}）`);
+      if (error.name === "TimeoutError" || error.name === "AbortError") {
+        if (!generating) throw campusChatError("读取交大对话登录状态或模型超时，请稍后重试");
+        if (!receivedHeaders) throw campusChatError("交大对话接口 45 秒内未响应");
+        if (timedOut === "total") throw campusChatError(stage === "answer" ? "交大对话的总结输出超过 4 分钟" : "交大对话在 4 分钟内未给出总结正文");
+        throw campusChatError(stage === "reasoning" ? "交大对话推理过程中 45 秒无输出" : "交大对话连接后 45 秒无新数据");
+      }
+      if (generating && (error.status === 400 || error.status === 404)) {
+        state.campusChatModel = "";
+        throw campusChatError("交大对话无法使用当前模型，请在设置中检查模型 ID");
+      }
+      throw campusChatError(generating ? "交大对话暂时无法生成总结，请检查网页端是否可用" : "无法连接交大对话，请检查网页端是否可用");
+    } finally {
+      clearTimeout(totalTimer);
+      clearTimeout(idleTimer);
+    }
+  }
+
+  function campusChatError(message) {
+    return Object.assign(new Error(message), { code: "CAMPUS_CHAT" });
   }
 
   function latestReviewFingerprint(reviews) {
@@ -3010,35 +4416,115 @@
 
   function requestJson(url, options = {}) {
     const method = options.method || "GET";
-    const requestKey = `${method} ${url} ${options.data ? JSON.stringify(options.data).slice(0, 200) : ""}`;
+    const requestKey = `${method} ${url} ${options.anonymous ? "anonymous" : "session"}`;
     if (method === "GET" && state.activeRequests.has(requestKey)) return state.activeRequests.get(requestKey);
     const promise = new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
+      const timeout = options.timeout || 30000;
+      let request;
+      const finish = (body) => {
+        clearTimeout(timer);
+        resolve(body);
+      };
+      const fail = (error) => {
+        clearTimeout(timer);
+        reject(error);
+      };
+      const timeoutError = () => Object.assign(new Error("网络请求超时"), { code: "REQUEST_TIMEOUT" });
+      // Fetch-backed Tampermonkey requests do not honor the native timeout on Chrome.
+      const timer = setTimeout(() => {
+        fail(timeoutError());
+        request?.abort?.();
+      }, timeout);
+      request = GM_xmlhttpRequest({
         method,
         url,
         headers: options.headers || { "Content-Type": "application/json" },
         data: options.data ? JSON.stringify(options.data) : undefined,
-        timeout: 30000,
+        timeout,
+        anonymous: options.anonymous === true,
+        redirect: options.redirect,
         onload: (response) => {
           if (response.status < 200 || response.status >= 300) {
-            reject(new Error(`请求失败 ${response.status}: ${String(response.responseText || "").slice(0, 300)}`));
+            const error = new Error(`请求失败 ${response.status}`);
+            error.status = response.status;
+            fail(error);
             return;
           }
           try {
-            resolve(JSON.parse(response.responseText || "{}"));
+            finish(JSON.parse(response.responseText || "{}"));
           } catch (error) {
-            reject(new Error("响应不是 JSON"));
+            fail(Object.assign(new Error("响应不是 JSON"), { code: "INVALID_JSON" }));
           }
         },
-        onerror: () => reject(new Error("网络请求失败")),
-        ontimeout: () => reject(new Error("网络请求超时")),
+        onerror: () => fail(new Error("网络请求失败")),
+        ontimeout: () => fail(timeoutError()),
+        onabort: () => fail(new Error("网络请求已取消")),
       });
     }).finally(() => state.activeRequests.delete(requestKey));
     if (method === "GET") state.activeRequests.set(requestKey, promise);
     return promise;
   }
 
-  function requestJCourseJson(url, options = {}) {
+  async function readCompletionResponse(stream, onActivity) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let content = "";
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (value?.length) onActivity?.();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        for (;;) {
+          const eventStart = /^\s*(?:(?:event:|id:|retry:|:)[^\n]*\n\s*)*data:\s*/.exec(buffer);
+          if (!eventStart) break;
+          const payload = buffer.slice(eventStart[0].length);
+          if (payload.startsWith("[DONE]")) {
+            void reader.cancel().catch(() => {});
+            return { choices: [{ message: { content } }] };
+          }
+          // SJTU Chat can concatenate JSON events without the usual SSE line breaks.
+          const length = completionEventLength(payload);
+          if (!length) break;
+          const event = JSON.parse(payload.slice(0, length));
+          if (event.error) {
+            void reader.cancel().catch(() => {});
+            return event;
+          }
+          buffer = payload.slice(length);
+          const choice = event.choices?.[0];
+          if (typeof choice?.message?.content === "string") content = choice.message.content;
+          else if (typeof choice?.delta?.content === "string") content += choice.delta.content;
+          if (content.trim()) onActivity?.("answer");
+          else if (choice?.delta?.reasoning_content || choice?.message?.reasoning_content) onActivity?.("reasoning");
+          if (content.trim() && choice?.finish_reason === "stop") {
+            void reader.cancel().catch(() => {});
+            return { choices: [{ message: { content } }] };
+          }
+        }
+        if (done) return { choices: [{ message: { content } }] };
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  function completionEventLength(payload) {
+    if (!payload.startsWith("{")) return 0;
+    let depth = 0;
+    let inString = false;
+    for (let i = 0; i < payload.length; i += 1) {
+      const char = payload[i];
+      if (inString && char === "\\") i += 1;
+      else if (char === '"') inString = !inString;
+      else if (!inString && char === "{") depth += 1;
+      else if (!inString && char === "}" && --depth === 0) return i + 1;
+    }
+    return 0;
+  }
+
+  async function requestJCourseJson(url, options = {}) {
+    if (Date.now() < state.communityRetryAt) throw Object.assign(new Error("选课社区暂时繁忙，请稍后重试"), { code: "JCOURSE_BUSY" });
     const headers = {};
     if (options.headers) {
       const keys = Object.keys(options.headers);
@@ -3050,7 +4536,15 @@
     const optionKeys = Object.keys(options);
     for (let i = 0; i < optionKeys.length; i += 1) nextOptions[optionKeys[i]] = options[optionKeys[i]];
     nextOptions.headers = headers;
-    return requestJson(url, nextOptions);
+    nextOptions.timeout = Math.min(options.timeout || COMMUNITY_TIMEOUT_MS, COMMUNITY_TIMEOUT_MS);
+    try {
+      return await requestJson(url, nextOptions);
+    } catch (error) {
+      if (error.code === "REQUEST_TIMEOUT" || error.status === 429 || error.status >= 500) {
+        state.communityRetryAt = Date.now() + COMMUNITY_RETRY_DELAY_MS;
+      }
+      throw error;
+    }
   }
 
   function formatRating(rating) {
@@ -3107,24 +4601,24 @@
   function parseScheduleText(text) {
     const normalized = normalizeScheduleText(text);
     if (!normalized) return [];
-    const patterns = [
-      /星期([一二三四五六日天])\s*第?\s*(\d{1,2})(?:\s*[-~－—至]\s*(\d{1,2}))?\s*节(?:\s*\{([^}]+)\})?/g,
-      /(?:\{([^}]+)\}\s*)?星期([一二三四五六日天])\s*第?\s*(\d{1,2})(?:\s*[-~－—至]\s*(\d{1,2}))?\s*节/g,
-      /星期([一二三四五六日天])\s*[（(]?\s*(\d{1,2})(?:\s*[-~－—至]\s*(\d{1,2}))?\s*节?[）)]?(?:\s*\{([^}]+)\})?/g,
-    ];
+    const pattern = /(?:\{([^}]+)\}[ \t]*)?星期([一二三四五六日天])[ \t]*[（(]?[ \t]*第?[ \t]*(\d{1,2}(?:[ \t]*[-~－—至][ \t]*\d{1,2})?(?:[ \t]*节?[ \t]*[,、][ \t]*第?[ \t]*\d{1,2}(?:[ \t]*[-~－—至][ \t]*\d{1,2})?)*)[ \t]*节?[）)]?(?:[（(]([单双])周?[）)])?(?:[ \t]*\{([^}]+)\})?/g;
     const slots = [];
-    for (let i = 0; i < patterns.length; i += 1) {
-      let match;
-      while ((match = patterns[i].exec(normalized))) {
-        const weekTextFirst = i === 1;
-        const weekday = weekdayToNumber(weekTextFirst ? match[2] : match[1]);
-        const start = Number(weekTextFirst ? match[3] : match[2]);
-        const end = Number((weekTextFirst ? match[4] : match[3]) || start);
-        const weeks = parseWeeks((weekTextFirst ? match[1] : match[4]) || "1-16周");
-        const slot = weekday && start && end && weeks.size
-          ? { weekday, start: Math.min(start, end), end: Math.max(start, end), weeks: sortedSetValues(weeks) }
-          : null;
-        if (slot && !slotExists(slots, slot)) slots.push(slot);
+    for (const [, before, day, periods, parity, after] of normalized.matchAll(pattern)) {
+      const weekday = weekdayToNumber(day);
+      const weeks = parseWeeks(after || before || "1-16周");
+      if (!weekday || !weeks.size) continue;
+      const meetingWeeks = [];
+      for (const week of sortedSetValues(weeks)) {
+        if (!parity || week % 2 === Number(parity === "单")) meetingWeeks.push(week);
+      }
+      if (!meetingWeeks.length) continue;
+      for (const range of periods.split(/[,、]/)) {
+        const [startText, endText] = range.replace(/第|节/g, "").split(/[-~－—至]/);
+        const start = Number(startText);
+        const end = Number(endText || startText);
+        if (!start || !end) continue;
+        const slot = { weekday, start: Math.min(start, end), end: Math.max(start, end), weeks: meetingWeeks };
+        if (!slotExists(slots, slot)) slots.push(slot);
       }
     }
     return slots;
@@ -3229,15 +4723,29 @@
 
   function addRowStatus(row, text, className) {
     const target = row.querySelector(".an") || row.lastElementChild || row;
+    setPlainStatus(target, text, className, "jcp-row-status");
+  }
+
+  function setPlainStatus(target, text, className, ownedClass) {
+    const previous = target.querySelector("." + ownedClass);
+    if (previous?.classList.contains(className) && previous.textContent === text) return;
+    previous?.remove();
     const tag = document.createElement("span");
-    tag.className = `jcp-badge jcp-row-status ${className}`;
+    tag.className = ["jcp-badge", ownedClass, className].join(" ");
     tag.textContent = text;
     target.appendChild(tag);
   }
 
   function addConflictStatus(target, text, matches, ownedClass) {
+    const labels = [text];
+    for (const match of matches) labels.push(match.label);
+    const signature = JSON.stringify(labels);
+    const previous = target.querySelector("." + ownedClass);
+    if (previous?.dataset.conflicts === signature) return;
+    previous?.remove();
     const tag = document.createElement("button");
     tag.type = "button";
+    tag.dataset.conflicts = signature;
     tag.className = `jcp-badge jcp-conflict-tag jcp-conflict-details ${ownedClass}`;
     tag.setAttribute("aria-expanded", "false");
     tag.setAttribute("aria-label", `${text}，查看冲突课程`);
@@ -3290,6 +4798,8 @@
     tag.classList.remove("jcp-popover-up");
     const rect = tag.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
+    const right = Math.max(popover.offsetWidth + 8, Math.min(rect.right, document.documentElement.clientWidth - 8));
+    popover.style.setProperty("--jcp-popover-right", `${rect.right - right}px`);
     if (popover.offsetHeight + 12 > spaceBelow && rect.top > spaceBelow) tag.classList.add("jcp-popover-up");
   }
 
@@ -3436,8 +4946,8 @@
 
   function getMultilineText(element) {
     if (!element) return "";
-    const htmlText = element.innerHTML ? element.innerHTML.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "") : "";
-    const titleText = element.getAttribute && element.getAttribute("title") ? element.getAttribute("title") : "";
+    const htmlText = (element.innerHTML || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "");
+    const titleText = element.getAttribute?.("title") || "";
     return normalizeText(`${htmlText}\n${titleText}`);
   }
 
@@ -3446,9 +4956,13 @@
   }
 
   function normalizeText(text) {
-    const textarea = document.createElement("textarea");
-    textarea.innerHTML = String(text || "");
-    return textarea.value.replace(/\u00a0/g, " ").replace(/[ \t]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
+    let value = String(text || "");
+    if (value.includes("&")) {
+      const textarea = document.createElement("textarea");
+      textarea.innerHTML = value;
+      value = textarea.value;
+    }
+    return value.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/[ \t]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
   }
 
   function getCache(cache, key) {
