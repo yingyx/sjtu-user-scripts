@@ -212,6 +212,59 @@ test("module projections count each course once and distinguish pending, future 
   assert.match(projection().label, /差 5 学分.*教务/);
 });
 
+function sectionStatuses(sections, withSidebar = true) {
+  const time = "星期二第3-4节{1-16周}";
+  const group = { querySelector: () => ({ textContent: "(PHY1221)大学物理实验 (1) - 1 学分" }) };
+  const item = {
+    innerHTML: `张老师 实验室<p class="time">${time}</p>`,
+    closest: selector => selector === ".outer_xkxx_list" ? group : null,
+    querySelector: () => ({ innerHTML: time }),
+  };
+  const context = {
+    GM_getValue: (_, fallback) => fallback,
+    document: { querySelectorAll: selector => withSidebar && selector.includes("li.list-group-item") ? [item] : [] },
+  };
+  vm.runInNewContext(script.replace("injectStyles();\n  init();", `
+    state.selectedCourses = collectSelectedCourses();
+    ensureHeadingRight = course => course.heading;
+    normalizeHeadingRatingPosition = () => {};
+    setPlainStatus = addConflictStatus = (target, text) => { target.status = text; };
+    globalThis.api = { parseScheduleText, applyConflictState };
+  `), context);
+  const classList = { toggle() {} };
+  const rows = sections.map(({ action, teacher = "张老师", schedule = time }) => {
+    const cell = {};
+    const row = {
+      classList,
+      querySelector: selector => selector === ".an" ? cell : null,
+      querySelectorAll: selector => action && selector.includes(".an button") ? [{ textContent: action }] : [],
+    };
+    return { row, teacher, timeText: schedule, slots: context.api.parseScheduleText(schedule) };
+  });
+  const heading = {};
+  context.api.applyConflictState({ code: "PHY1221", courseName: "大学物理实验 (1)", panel: { classList }, heading, rows });
+  return { heading: heading.status, rows: rows.map(entry => entry.row.querySelector(".an").status) };
+}
+
+test("a course identified only by its sidebar heading does not conflict with itself", () => {
+  assert.deepEqual(sectionStatuses([{}]), { heading: "已选", rows: ["已选"] });
+});
+
+test("a native drop button identifies a selected section even before the sidebar loads", () => {
+  assert.deepEqual(sectionStatuses([{ action: "退选" }], false), { heading: "已选", rows: ["已选"] });
+});
+
+test("only the selected section is exempt from conflicts with its own course", () => {
+  const expected = { heading: "已选 1 班 · 1门", rows: ["已选", "冲突 1 门"] };
+  assert.deepEqual(sectionStatuses([{ action: "退选" }, { action: "选课" }]), expected);
+  assert.deepEqual(sectionStatuses([{}, { teacher: "李老师" }]), expected);
+  assert.deepEqual(sectionStatuses([{}, { schedule: "星期二第4-5节{1-16周}" }]), expected);
+  assert.deepEqual(sectionStatuses([{}, { schedule: "星期三第3-4节{1-16周}" }]), {
+    heading: "已选 1 班", rows: ["已选", undefined],
+  });
+  assert.deepEqual(sectionStatuses([{}, {}]).rows, ["冲突 1 门", "冲突 1 门"]);
+});
+
 test("timetable conflicts respect the weeks of each meeting", () => {
   const context = {
     GM_getValue: (_, fallback) => fallback,

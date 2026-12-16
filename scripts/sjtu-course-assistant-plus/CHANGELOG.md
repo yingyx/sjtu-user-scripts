@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed enrolled sections appearing as conflicts with themselves in independent selection. Other sections of the same course still show scheduling conflicts.
+
 ## 1.0.0
 
 - Added curriculum labels and selection highlighting to the recommended timetable, with advisory credit estimates in recommended and major course lists and a reminder that official review determines fulfillment.
