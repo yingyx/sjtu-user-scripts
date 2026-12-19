@@ -2,7 +2,7 @@
 // @name         SJTU Course Assistant Plus
 // @name:zh-CN   交大选课助手+
 // @namespace    https://course.sjtu.plus/
-// @version      1.0.1
+// @version      1.0.1-rc.2
 // @description  Enhance SJTU course selection with curriculum labels, saved filters, conflict filtering, jCourse reviews, and manageable LLM summary providers.
 // @description:zh-CN  增强交大选课页面，支持培养方案标注、筛选条件、冲突筛选、选课社区评价和可管理的 LLM 总结来源。
 // @author       Codex
@@ -3310,20 +3310,46 @@
     return { conflicts, pending, selected: selectedRows };
   }
 
+  function hasDropButton(entry) {
+    for (const button of entry.row.querySelectorAll(".an button")) {
+      if (normalizeText(button.textContent).replace(/\s/g, "") === "退选") return true;
+    }
+    return false;
+  }
+
   function isSelectedCourseRow(course, entry) {
-    if (!state.selectedCourses || !state.selectedCourses.length || !course || !entry) return false;
+    if (!course || !entry) return false;
+    if (hasDropButton(entry)) return true;
     const code = normalizeText(course.code).toUpperCase();
     const name = normalizeText(course.courseName);
-    const teacher = normalizeTeacherName(entry.teacher);
     for (let i = 0; i < state.selectedCourses.length; i += 1) {
       const selected = state.selectedCourses[i];
-      const text = selected.normalizedText || "";
-      const hasCourseIdentity = Boolean((code && text.indexOf(code) >= 0) || (name && selected.text && selected.text.indexOf(name) >= 0));
+      const label = selected.label || "";
+      const hasCourseIdentity = (code && (label.split(" ", 1)[0].toUpperCase() === code || selected.normalizedText.includes(code)))
+        || (name && (label === name || (!code && label.endsWith(" " + name)) || selected.text.includes(name)));
       if (!hasCourseIdentity) continue;
       const selectedTeacherText = normalizeTeacherName(selected.text);
-      const teacherMatches = !teacher || selectedTeacherText.indexOf(teacher) >= 0 || teacher.indexOf(selectedTeacherText) >= 0;
-      if (!teacherMatches && selectedTeacherText) continue;
-      if (!entry.slots.length || !selected.slots.length || hasConflict(entry.slots, selected.slots)) return true;
+      const matchesSection = (candidate) => {
+        const teacher = normalizeTeacherName(candidate.teacher);
+        if (teacher && selectedTeacherText && !selectedTeacherText.includes(teacher) && !teacher.includes(selectedTeacherText)) return false;
+        if (!hasMultipleTeachingClasses(course)) {
+          return !candidate.slots.length || !selected.slots.length || hasConflict(candidate.slots, selected.slots);
+        }
+        return candidate.slots.length > 0 && candidate.slots.length === selected.slots.length
+          && candidate.slots.every(slot => slotExists(selected.slots, slot));
+      };
+      if (!matchesSection(entry)) continue;
+      if (!hasMultipleTeachingClasses(course)) return true;
+      // A sidebar entry must identify one section, and a native drop action takes precedence.
+      let ambiguous = false;
+      for (const other of course.rows) {
+        if (other === entry) continue;
+        if (hasDropButton(other) || matchesSection(other)) {
+          ambiguous = true;
+          break;
+        }
+      }
+      if (!ambiguous) return true;
     }
     return false;
   }
