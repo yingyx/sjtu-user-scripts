@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed jCourse search links by using only the course title, falling back to the course code when the title is missing.
+
 ## 1.0.0
 
 - Added curriculum labels and selection highlighting to the recommended timetable, with advisory credit estimates in recommended and major course lists and a reminder that official review determines fulfillment.

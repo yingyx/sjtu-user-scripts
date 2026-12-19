@@ -349,8 +349,8 @@ test("community matching includes same-name aliases and keeps teacher-specific r
   const course = { code: "MSE1112", courseName: "材料美学" };
   assert.deepEqual(Array.from(context.matchCourses(records, course, "", ""), ({ course }) => course.id), [1, 3, 2]);
   assert.deepEqual(Array.from(context.matchCourses(records, course, "甲", ""), ({ course }) => course.id), [1, 2]);
-  assert.equal(new URL(context.link(course.code, course.courseName, "甲")).searchParams.get("q"), "材料美学 甲");
-  assert.equal(new URL(context.link(course.code, course.courseName, "甲；乙")).searchParams.get("q"), "材料美学");
+  assert.equal(new URL(context.link(course.code, course.courseName, "甲")).searchParams.get("q"), "材料美学");
+  assert.equal(new URL(context.link(course.code, " ")).searchParams.get("q"), course.code);
   assert.deepEqual(Array.from(context.matchCourses(records, course, "甲、乙；", ""), ({ course }) => course.id), [1, 3, 2]);
   assert.equal(context.matchCourses(records, { ...course, code: "NEW" }, "", "").length, 0);
   assert.equal(context.matchCourses(records, { ...course, code: "NEW" }, "", "材料学院").length, 3);

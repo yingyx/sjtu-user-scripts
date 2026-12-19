@@ -2,7 +2,7 @@
 // @name         SJTU Course Assistant Plus
 // @name:zh-CN   交大选课助手+
 // @namespace    https://course.sjtu.plus/
-// @version      1.0.0
+// @version      1.0.1-rc.1
 // @description  Enhance SJTU course selection with curriculum labels, saved filters, conflict filtering, jCourse reviews, and manageable LLM summary providers.
 // @description:zh-CN  增强交大选课页面，支持培养方案标注、筛选条件、冲突筛选、选课社区评价和可管理的 LLM 总结来源。
 // @author       Codex
@@ -3474,13 +3474,15 @@
   }
 
   function ensureCommunityLink(course, info, entry = course.rows[0]) {
-    const searchUrl = communitySearchUrl(course.code, course.courseName, entry?.teacher);
+    const teacher = entry?.teacher || firstTeacher(course.rows);
+    const department = entry?.department || course.department;
+    const sourceKey = jcourseSourcesKey(course, teacher, department);
     const existing = info.querySelector(".jcp-community-link");
-    if (existing?.dataset.searchUrl === searchUrl) return;
+    if (existing?.dataset.sourceKey === sourceKey) return;
     const link = existing || document.createElement("a");
     link.className = "jcp-community-link";
-    link.href = searchUrl;
-    link.dataset.searchUrl = link.href;
+    link.dataset.sourceKey = sourceKey;
+    link.dataset.searchUrl = communitySearchUrl(course.code, course.courseName);
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.textContent = "选课社区";
@@ -3488,9 +3490,7 @@
       link.addEventListener("click", (event) => event.stopPropagation());
       info.appendChild(link);
     }
-    const teacher = entry?.teacher || firstTeacher(course.rows);
-    const department = entry?.department || course.department;
-    updateCommunityLink(info, getCache(state.jcourseCache, jcourseSourcesKey(course, teacher, department))?.sources);
+    updateCommunityLink(info, getCache(state.jcourseCache, sourceKey)?.sources);
   }
 
   function updateCommunityLink(container, sources) {
@@ -3501,10 +3501,8 @@
       : link.dataset.searchUrl;
   }
 
-  function communitySearchUrl(code, name, teacher) {
-    const normalizedTeacher = normalizeTeacherName(teacher);
-    const teacherName = normalizedTeacher && !normalizedTeacher.includes(",") ? normalizedTeacher : "";
-    const query = name ? [name, teacherName].join(" ").trim() : code;
+  function communitySearchUrl(code, name) {
+    const query = name?.trim() || code;
     return `https://course.sjtu.plus/course?q=${encodeURIComponent(query)}`;
   }
 
