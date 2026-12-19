@@ -2,7 +2,7 @@
 // @name         SJTU Course Assistant Plus
 // @name:zh-CN   交大选课助手+
 // @namespace    https://course.sjtu.plus/
-// @version      1.0.1-rc.2
+// @version      1.0.1
 // @description  Enhance SJTU course selection with curriculum labels, saved filters, conflict filtering, jCourse reviews, and manageable LLM summary providers.
 // @description:zh-CN  增强交大选课页面，支持培养方案标注、筛选条件、冲突筛选、选课社区评价和可管理的 LLM 总结来源。
 // @author       Codex

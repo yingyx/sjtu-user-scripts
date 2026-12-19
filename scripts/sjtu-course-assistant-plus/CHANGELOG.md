@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.1
 
 - Fixed jCourse search links by using only the course title, falling back to the course code when the title is missing.
 - Fixed enrolled sections appearing as conflicts with themselves in independent selection. Other sections of the same course still show scheduling conflicts.
